@@ -32,13 +32,16 @@ jobs:
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             echo "created_from_secret=true" >> "$GITHUB_OUTPUT"
+            export CONFIG_SOURCE="secret:GOOGLE_SERVICES_JSON"
             echo "Loaded app/google-services.json from GOOGLE_SERVICES_JSON secret."
           elif [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d ' \t\r\n' | base64 --decode > app/google-services.json
             echo "created_from_secret=true" >> "$GITHUB_OUTPUT"
+            export CONFIG_SOURCE="secret:GOOGLE_SERVICES_JSON_BASE64"
             echo "Loaded app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
           elif [ -f app/google-services.json ]; then
             echo "created_from_secret=false" >> "$GITHUB_OUTPUT"
+            export CONFIG_SOURCE="repository:app/google-services.json"
             echo "Using existing app/google-services.json from repository."
           else
             echo "::error::Missing Firebase configuration. Add GitHub Secret GOOGLE_SERVICES_JSON (raw JSON) or GOOGLE_SERVICES_JSON_BASE64."
@@ -46,34 +49,52 @@ jobs:
           fi
 
           python3 -c '
-          import json, sys
+          import json, os, sys
+          source = os.environ.get("CONFIG_SOURCE", "unknown")
           try:
               with open("app/google-services.json", "r", encoding="utf-8") as f:
                   data = json.load(f)
           except Exception:
-              print("::error::app/google-services.json is not valid JSON.", file=sys.stderr)
+              print(f"::error::app/google-services.json (from {source}) is not valid JSON.", file=sys.stderr)
               sys.exit(1)
           proj = (data.get("project_info") or {}).get("project_id", "")
-          pkgs = [
-              ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name", "")
-              for c in (data.get("client") or [])
-          ]
           if proj != "styleoai-dev":
-              print(f"::error::Unexpected Firebase project_id: {proj!r} (expected styleoai-dev).", file=sys.stderr)
+              print(f"::error::Unexpected Firebase project_id: {proj!r} (expected styleoai-dev, source={source}).", file=sys.stderr)
               sys.exit(1)
-          if "com.styleoai.app" not in pkgs:
-              print("::error::Firebase configuration does not include package_name com.styleoai.app.", file=sys.stderr)
+          clients = data.get("client") or []
+          matching_clients = [
+              c for c in clients
+              if ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name") == "com.styleoai.app"
+          ]
+          if not matching_clients:
+              print(f"::error::Firebase configuration (source={source}) does not include package_name com.styleoai.app.", file=sys.stderr)
               sys.exit(1)
+          oauth_clients = matching_clients[0].get("oauth_client") or []
+          oauth_types = sorted({oc.get("client_type") for oc in oauth_clients if oc.get("client_type") is not None})
           has_web_oauth = any(
-              oc.get("client_type") == 3 and bool(oc.get("client_id"))
-              for c in (data.get("client") or [])
-              for oc in (c.get("oauth_client") or [])
+              oc.get("client_type") == 3
+              and isinstance(oc.get("client_id"), str)
+              and oc.get("client_id", "").endswith(".apps.googleusercontent.com")
+              for oc in oauth_clients
           )
+          has_android_oauth = any(
+              oc.get("client_type") == 1
+              and ((oc.get("android_info") or {}).get("package_name") == "com.styleoai.app")
+              and bool((oc.get("android_info") or {}).get("certificate_hash"))
+              for oc in oauth_clients
+          )
+          print(f"Validated Firebase config (source={source}): project_id=styleoai-dev, package_name=com.styleoai.app, oauth_client_types={oauth_types}")
           if not has_web_oauth:
-              print("::warning::No Web OAuth client (client_type=3) found in google-services.json. Update GOOGLE_SERVICES_JSON secret with the latest file for Google Sign-In.")
-          else:
-              print("Validated Web OAuth client (client_type=3) is present for Google Sign-In.")
-          print("Validated Firebase configuration: project_id=styleoai-dev, package_name=com.styleoai.app")
+              print(
+                  f"::error::Missing Web OAuth client (client_type=3) in app/google-services.json (source={source}). "
+                  "Google Services Gradle plugin cannot generate R.string.default_web_client_id without it. "
+                  "Update your GitHub repository secret GOOGLE_SERVICES_JSON (or GOOGLE_SERVICES_JSON_BASE64) with the latest google-services.json downloaded from Firebase Console (styleoai-dev) after enabling Google Sign-In.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if not has_android_oauth:
+              print("::warning::No Android OAuth client (client_type=1) found for com.styleoai.app. Add your APK SHA-1 fingerprint in Firebase Console for runtime Google Sign-In.")
+          print("Validated Google OAuth configuration: Web OAuth client (client_type=3) present.")
           '
 
       - name: Prepare debug.keystore for debugConfig
@@ -103,11 +124,22 @@ jobs:
             echo "Generated temporary CI debug.keystore matching debugConfig."
           fi
 
+      - name: Verify default_web_client_id generation
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:processDebugGoogleServices
+          GENERATED_XML="app/build/generated/res/processDebugGoogleServices/values/values.xml"
+          test -f "$GENERATED_XML"
+          if ! grep -q 'name="default_web_client_id"' "$GENERATED_XML"; then
+            echo "::error::default_web_client_id was not generated by processDebugGoogleServices. Verify GOOGLE_SERVICES_JSON contains a client_type=3 Web OAuth client for com.styleoai.app."
+            exit 1
+          fi
+          echo "Verified default_web_client_id resource was generated (value redacted)."
+
       - name: Build Debug APK
         env:
           STYLEO_API_BASE_URL: ${{ secrets.STYLEO_API_BASE_URL }}
         run: |
-          chmod +x gradlew
           ./gradlew :app:assembleDebug
 
       - name: Verify Debug APK (existence, package ID, signature, size)

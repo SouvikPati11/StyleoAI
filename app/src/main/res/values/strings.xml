@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">StyleoAI</string>
+    <string name="login_tagline">AI Photo Studio &amp; Creative Engine</string>
+    <string name="login_subtitle">Sign in with your mobile number to create, edit, and manage studio-grade AI photography.</string>
+    <string name="btn_send_otp">Send OTP</string>
+    <string name="btn_verify_otp">Verify &amp; Continue</string>
+    <string name="btn_change_number">Change Number</string>
+    <string name="btn_resend_otp">Resend OTP</string>
+    <string name="ai_firebase_required_banner">AI generation requires Firebase AI Logic. Showing clearly labeled preview output until Firebase is enabled.</string>
+    <string name="sandbox_mode_notice">Local sandbox mode — OTP, AutoPay mandate, and live cloud sync activate once Firebase and Razorpay backend are connected.</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_explore">Explore</string>
+    <string name="nav_create">Create</string>
+    <string name="nav_creations">Creations</string>
+    <string name="nav_profile">Profile</string>
+    <string name="btn_start_free_trial">Start Free Trial</string>
+    <string name="btn_not_now">Not Now</string>
+    <string name="btn_generate">Generate</string>
+    <string name="btn_generate_again">Generate Again</string>
+    <string name="btn_download">Save</string>
+    <string name="btn_share">Share</string>
+    <string name="btn_delete">Delete</string>
+    <string name="btn_cancel_subscription">Cancel Subscription</string>
+    <string name="btn_logout">Log Out</string>
+    <string name="btn_delete_account">Delete Account</string>
+    <string name="privacy_policy_title">Privacy Policy</string>
+    <string name="terms_title">Terms &amp; Conditions</string>
+</resources>

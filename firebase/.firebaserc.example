@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "dev": "REPLACE_WITH_YOUR_NEW_DEV_PROJECT_ID",
+    "prod": "REPLACE_WITH_YOUR_NEW_PROD_PROJECT_ID"
+  }
+}

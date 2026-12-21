@@ -1,0 +1,1260 @@
+package com.styleoai.app.data.repository
+
+import android.content.Context
+import androidx.room.withTransaction
+import com.styleoai.app.BuildConfig
+import com.styleoai.app.data.local.*
+import com.styleoai.app.data.remote.FirebaseBootstrap
+import com.styleoai.app.data.remote.StyleoApiClient
+import com.styleoai.app.model.*
+import kotlinx.coroutines.flow.*
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+class StyleoRepository(
+    private val context: Context,
+    private val db: StyleoDatabase,
+    private val sessionStore: SessionStore,
+    val aiRepository: AiRepository
+) {
+    private val dao = db.dao()
+
+    val activeUid: Flow<String?> = sessionStore.activeUid
+    val themeMode: Flow<AppThemeMode> = sessionStore.themeMode
+
+    suspend fun setThemeMode(mode: AppThemeMode) {
+        sessionStore.setThemeMode(mode)
+    }
+
+    suspend fun initialize() {
+        seedInitialCatalogIfNeeded(dao)
+    }
+
+    // ---- Auth / OTP (Strict production enforcement; sandbox OTP allowed ONLY in debug) ----
+
+    suspend fun syncAuthenticatedFirebaseSession(
+        countryCode: String,
+        rawPhone: String
+    ): Result<UserProfile> {
+        val fbUser = FirebaseBootstrap.authOrNull(context)?.currentUser
+            ?: return Result.failure(IllegalStateException("Firebase Phone Auth session missing."))
+        val api = StyleoApiClient.create(context)
+        val serverAdmin = FirebaseBootstrap.isCurrentUserAdmin(context)
+
+        val remoteUser = if (api != null) {
+            runCatching { api.bootstrapSession() }.getOrNull()?.body()?.user
+        } else {
+            null
+        }
+        val role = when {
+            remoteUser?.role == "ADMIN" || serverAdmin -> "ADMIN"
+            else -> "USER"
+        }
+        val active = remoteUser?.active ?: true
+        if (!active) {
+            FirebaseBootstrap.signOut(context)
+            return Result.failure(IllegalStateException("This account is blocked. Please contact support."))
+        }
+
+        val now = System.currentTimeMillis()
+        val profile = UserEntity(
+            uid = fbUser.uid,
+            phoneNumber = rawPhone.filter { it.isDigit() },
+            countryCode = countryCode,
+            displayName = remoteUser?.displayName ?: "Creator ${rawPhone.filter { it.isDigit() }.takeLast(4)}",
+            role = role,
+            notificationsEnabled = remoteUser?.notificationsEnabled ?: true,
+            trialEligible = remoteUser?.trialEligible ?: (role != "ADMIN"),
+            active = true,
+            createdAt = dao.getUser(fbUser.uid)?.createdAt ?: now,
+            lastActiveAt = now
+        )
+        dao.upsertUser(profile)
+        if (dao.getWallet(fbUser.uid) == null) {
+            dao.upsertWallet(WalletEntity(fbUser.uid, 0, 0, 0, 0, now))
+        }
+        sessionStore.setActiveUid(profile.uid)
+        return Result.success(profile.toDomain())
+    }
+
+    suspend fun authenticateWithPhoneOtp(
+        countryCode: String,
+        rawPhone: String,
+        otp: String
+    ): Result<UserProfile> {
+        val cleanedPhone = rawPhone.filter { it.isDigit() }
+        if (cleanedPhone.length < 7 || cleanedPhone.length > 15) {
+            return Result.failure(IllegalArgumentException("Enter a valid mobile number."))
+        }
+        if (otp.length != 6 || !otp.all { it.isDigit() }) {
+            return Result.failure(IllegalArgumentException("Enter the 6-digit OTP code."))
+        }
+        if (!BuildConfig.ENABLE_SANDBOX_MODE) {
+            return Result.failure(
+                IllegalStateException(
+                    "Sandbox OTP is disabled in release builds. Configure Firebase Phone Auth (app/google-services.json) to sign in."
+                )
+            )
+        }
+        // Debug-only local sandbox fallback when Firebase is not yet attached.
+        val now = System.currentTimeMillis()
+        val existing = dao.getUserByPhone(countryCode, cleanedPhone)
+        if (existing != null && !existing.active) {
+            return Result.failure(IllegalStateException("This account is blocked. Please contact support."))
+        }
+        val user = if (existing != null) {
+            val updated = existing.copy(lastActiveAt = now)
+            dao.upsertUser(updated)
+            updated
+        } else {
+            val newUid = "usr_${UUID.randomUUID().toString().take(8)}"
+            val created = UserEntity(
+                uid = newUid,
+                phoneNumber = cleanedPhone,
+                countryCode = countryCode,
+                displayName = "Creator ${cleanedPhone.takeLast(4)}",
+                role = "USER", // Never self-assign ADMIN on client registration
+                notificationsEnabled = true,
+                trialEligible = true,
+                active = true,
+                createdAt = now,
+                lastActiveAt = now
+            )
+            db.withTransaction {
+                dao.upsertUser(created)
+                dao.upsertWallet(
+                    WalletEntity(
+                        userId = newUid,
+                        paidCredits = 0,
+                        bonusCredits = 10, // Welcome starter credits for testing studio
+                        trialCredits = 0,
+                        reservedCredits = 0,
+                        updatedAt = now
+                    )
+                )
+                dao.insertTransaction(
+                    CreditTransactionEntity(
+                        id = newId("tx"),
+                        userId = newUid,
+                        type = CreditTxType.BONUS.name,
+                        amount = 10,
+                        previousBalance = 0,
+                        newBalance = 10,
+                        referenceId = "welcome_signup",
+                        note = "Welcome studio credits",
+                        status = "COMPLETED",
+                        timestamp = now
+                    )
+                )
+            }
+            created
+        }
+        sessionStore.setActiveUid(user.uid)
+        return Result.success(user.toDomain())
+    }
+
+    suspend fun logout() {
+        FirebaseBootstrap.signOut(context)
+        sessionStore.setActiveUid(null)
+    }
+
+    suspend fun deleteAccount(uid: String): Result<Unit> {
+        return try {
+            db.withTransaction {
+                dao.deleteUserJobs(uid)
+                dao.deleteUserTransactions(uid)
+                dao.deleteWallet(uid)
+                dao.deleteUser(uid)
+            }
+            sessionStore.setActiveUid(null)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // ---- User Flows ----
+
+    fun observeUser(uid: String): Flow<UserProfile?> =
+        dao.observeUser(uid).map { it?.toDomain() }
+
+    fun observeWallet(uid: String): Flow<WalletSummary?> =
+        dao.observeWallet(uid).map { it?.toDomain() }
+
+    fun observeTransactions(uid: String): Flow<List<CreditTransaction>> =
+        dao.observeTransactions(uid).map { list -> list.map { it.toDomain() } }
+
+    fun observePublishedTemplates(): Flow<List<StyleTemplate>> =
+        dao.observePublishedTemplates().map { list -> list.map { it.toDomain() } }
+
+    fun observeFavoriteIds(uid: String): Flow<Set<String>> =
+        dao.observeFavoriteIds(uid).map { it.toSet() }
+
+    fun observeUserJobs(uid: String): Flow<List<GenerationJob>> =
+        dao.observeUserJobs(uid).map { list -> list.map { it.toDomain() } }
+
+    fun observeJob(jobId: String): Flow<GenerationJob?> =
+        dao.observeJob(jobId).map { it?.toDomain() }
+
+    fun observeUserSubscription(uid: String): Flow<UserSubscription?> =
+        dao.observeUserSubscription(uid).map { it?.toDomain() }
+
+    fun observeUserPayments(uid: String): Flow<List<PaymentRecord>> =
+        dao.observeUserPayments(uid).map { list -> list.map { it.toDomain() } }
+
+    fun observePlans(): Flow<List<SubscriptionPlan>> =
+        dao.observePlans().map { list -> list.map { it.toDomain() } }
+
+    fun observePackages(): Flow<List<CreditPackage>> =
+        dao.observePackages().map { list -> list.map { it.toDomain() } }
+
+    fun observeUserNotifications(uid: String): Flow<List<AppNotification>> =
+        dao.observeUserNotifications(uid).map { list -> list.map { it.toDomain() } }
+
+    fun observeSettings(): Flow<AppSettings> =
+        dao.observeSettings().map {
+            it?.toDomain() ?: AppSettings(
+                maintenanceMode = false,
+                allowUserModelSelection = true,
+                freeTrialEnabled = true,
+                defaultTrialPlanId = "plan_pro_monthly",
+                rateLimitPerMinute = 10,
+                announcementBanner = "",
+                supportEmail = "support@styleoai.app",
+                minimumAppVersion = "1.0.0"
+            )
+        }
+
+    fun observeModels(): Flow<List<AiModelConfig>> =
+        dao.observeAllModels().map { list -> list.map { it.toDomain() } }
+
+    fun isTrialDismissedFor(uid: String): Flow<Boolean> =
+        sessionStore.isTrialDismissedFor(uid)
+
+    suspend fun dismissTrialPopup(uid: String) {
+        sessionStore.setTrialDismissedFor(uid, true)
+    }
+
+    suspend fun toggleFavorite(uid: String, templateId: String, currentlyFav: Boolean) {
+        val key = "${uid}_$templateId"
+        if (currentlyFav) dao.removeFavorite(key)
+        else dao.addFavorite(FavoriteTemplateEntity(key, uid, templateId, System.currentTimeMillis()))
+    }
+
+    suspend fun updateProfile(uid: String, displayName: String, notificationsEnabled: Boolean): Result<Unit> {
+        val trimmed = displayName.trim()
+        if (trimmed.length < 2) return Result.failure(IllegalArgumentException("Name must be at least 2 characters."))
+        val user = dao.getUser(uid) ?: return Result.failure(IllegalStateException("User not found"))
+        dao.upsertUser(user.copy(displayName = trimmed, notificationsEnabled = notificationsEnabled, lastActiveAt = System.currentTimeMillis()))
+        return Result.success(Unit)
+    }
+
+    suspend fun markNotificationRead(id: String) {
+        dao.markNotificationRead(id)
+    }
+
+    // ---- Free Trial + AutoPay Authorization (Sandbox verified flow) ----
+
+    suspend fun startFreeTrialWithAutoPay(
+        uid: String,
+        planId: String,
+        mandateMethod: String,
+        idempotencyKey: String = "trial_${uid}_$planId"
+    ): Result<UserSubscription> {
+        if (!BuildConfig.ENABLE_SANDBOX_MODE) {
+            return Result.failure(
+                IllegalStateException(
+                    "Trial activation requires verified backend AutoPay mandate authorization (Razorpay / Play Billing)."
+                )
+            )
+        }
+        return try {
+            val existingPayment = dao.getPaymentByIdempotencyKey(idempotencyKey)
+            if (existingPayment != null) {
+                val existingSub = dao.getUserSubscription(uid)
+                if (existingSub != null) return Result.success(existingSub.toDomain())
+            }
+            val user = dao.getUser(uid) ?: return Result.failure(IllegalStateException("User not found"))
+            if (!user.trialEligible) return Result.failure(IllegalStateException("Free trial has already been used for this account."))
+            val plan = dao.getPlan(planId) ?: return Result.failure(IllegalStateException("Selected plan unavailable."))
+
+            val now = System.currentTimeMillis()
+            val trialEnds = now + plan.trialDurationDays * 86_400_000L
+            val subId = newId("sub")
+            val paymentId = newId("pay")
+
+            val subEntity = SubscriptionEntity(
+                id = subId,
+                userId = uid,
+                planId = plan.id,
+                planName = plan.name,
+                priceInr = plan.priceInr,
+                billingFrequency = plan.billingFrequency,
+                status = SubscriptionStatus.TRIALING.name,
+                autoPayStatus = "Authorized ($mandateMethod - Sandbox)",
+                mandateReference = "mnd_${UUID.randomUUID().toString().take(8)}",
+                trialEndsAt = trialEnds,
+                nextBillingAt = trialEnds,
+                startedAt = now,
+                cancelledAt = null
+            )
+
+            db.withTransaction {
+                dao.upsertSubscription(subEntity)
+                dao.upsertUser(user.copy(trialEligible = false, lastActiveAt = now))
+                dao.upsertPayment(
+                    PaymentEntity(
+                        id = paymentId,
+                        userId = uid,
+                        kind = PaymentKind.TRIAL_AUTH.name,
+                        referenceId = subId,
+                        description = "${plan.name} AutoPay mandate verification (Sandbox)",
+                        amountInr = plan.authAmountInr,
+                        feeInr = 0.0,
+                        status = PaymentStatus.SUCCESS.name,
+                        providerRef = "rzp_sandbox_${paymentId.takeLast(6)}",
+                        idempotencyKey = idempotencyKey,
+                        timestamp = now
+                    )
+                )
+                val wallet = dao.getWallet(uid) ?: WalletEntity(uid, 0, 0, 0, 0, now)
+                val prev = wallet.paidCredits + wallet.bonusCredits + wallet.trialCredits
+                val updatedWallet = wallet.copy(trialCredits = wallet.trialCredits + plan.trialCredits, updatedAt = now)
+                dao.upsertWallet(updatedWallet)
+                dao.insertTransaction(
+                    CreditTransactionEntity(
+                        id = newId("tx"),
+                        userId = uid,
+                        type = CreditTxType.TRIAL_GRANT.name,
+                        amount = plan.trialCredits,
+                        previousBalance = prev,
+                        newBalance = prev + plan.trialCredits,
+                        referenceId = subId,
+                        note = "${plan.trialDurationDays}-day free trial credits (${plan.name})",
+                        status = "COMPLETED",
+                        timestamp = now
+                    )
+                )
+                dao.upsertNotification(
+                    NotificationEntity(
+                        id = newId("notif"),
+                        userId = uid,
+                        title = "Free Trial Activated",
+                        body = "${plan.trialCredits} trial credits added for ${plan.name}. First billing scheduled after ${plan.trialDurationDays} days unless cancelled.",
+                        category = "SUBSCRIPTION",
+                        read = false,
+                        timestamp = now
+                    )
+                )
+            }
+            sessionStore.setTrialDismissedFor(uid, true)
+            Result.success(subEntity.toDomain())
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cancelSubscription(uid: String): Result<Unit> {
+        return try {
+            val sub = dao.getUserSubscription(uid) ?: return Result.failure(IllegalStateException("No active subscription."))
+            val now = System.currentTimeMillis()
+            dao.upsertSubscription(
+                sub.copy(
+                    status = SubscriptionStatus.CANCELLED.name,
+                    autoPayStatus = "Mandate Cancelled (No future charges)",
+                    cancelledAt = now
+                )
+            )
+            dao.upsertNotification(
+                NotificationEntity(
+                    id = newId("notif"),
+                    userId = uid,
+                    title = "Subscription Cancelled",
+                    body = "${sub.planName} renewal has been stopped. Remaining credits remain available.",
+                    category = "SUBSCRIPTION",
+                    read = false,
+                    timestamp = now
+                )
+            )
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // ---- Credit Package Purchase (Idempotent sandbox checkout) ----
+
+    suspend fun purchaseCreditPackage(uid: String, packageId: String): Result<Unit> {
+        if (!BuildConfig.ENABLE_SANDBOX_MODE) {
+            return Result.failure(
+                IllegalStateException(
+                    BillingPolicyGuard.resolve(
+                        enableSandbox = false,
+                        backendConfigured = StyleoApiClient.isConfigured()
+                    ).disclosureMessage
+                )
+            )
+        }
+        return try {
+            val pkg = dao.getPackage(packageId) ?: return Result.failure(IllegalStateException("Package unavailable."))
+            val now = System.currentTimeMillis()
+            val payId = newId("pay")
+            val idempotency = "pkg_${uid}_${packageId}_${now / 3000L}"
+            if (dao.getPaymentByIdempotencyKey(idempotency) != null) {
+                return Result.failure(IllegalStateException("Duplicate checkout ignored."))
+            }
+            val totalCredits = pkg.credits + pkg.bonusCredits
+            val fee = (pkg.priceInr * 0.02)
+            db.withTransaction {
+                dao.upsertPayment(
+                    PaymentEntity(
+                        id = payId,
+                        userId = uid,
+                        kind = PaymentKind.CREDIT_PACKAGE.name,
+                        referenceId = pkg.id,
+                        description = "${pkg.name} (${pkg.credits} + ${pkg.bonusCredits} bonus credits · Sandbox)",
+                        amountInr = pkg.priceInr,
+                        feeInr = fee,
+                        status = PaymentStatus.SUCCESS.name,
+                        providerRef = "rzp_sandbox_${payId.takeLast(6)}",
+                        idempotencyKey = idempotency,
+                        timestamp = now
+                    )
+                )
+                val wallet = dao.getWallet(uid) ?: WalletEntity(uid, 0, 0, 0, 0, now)
+                val prev = wallet.paidCredits + wallet.bonusCredits + wallet.trialCredits
+                dao.upsertWallet(
+                    wallet.copy(
+                        paidCredits = wallet.paidCredits + pkg.credits,
+                        bonusCredits = wallet.bonusCredits + pkg.bonusCredits,
+                        updatedAt = now
+                    )
+                )
+                dao.insertTransaction(
+                    CreditTransactionEntity(
+                        id = newId("tx"),
+                        userId = uid,
+                        type = CreditTxType.PACKAGE_PURCHASE.name,
+                        amount = totalCredits,
+                        previousBalance = prev,
+                        newBalance = prev + totalCredits,
+                        referenceId = payId,
+                        note = "${pkg.name} purchase (+${pkg.bonusCredits} bonus)",
+                        status = "COMPLETED",
+                        timestamp = now
+                    )
+                )
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // ---- Atomic Credit Reservation + Async AI Generation Job ----
+
+    suspend fun submitGenerationJob(
+        uid: String,
+        generationType: GenerationType,
+        templateId: String?,
+        userPrompt: String,
+        userInstruction: String,
+        inputImageUri: String?,
+        requestedModelId: String?,
+        aspectRatio: String,
+        resolution: String
+    ): Result<String> {
+        val settings = dao.getSettings()
+        if (settings?.maintenanceMode == true) {
+            return Result.failure(IllegalStateException("Studio is temporarily under maintenance."))
+        }
+        val template = if (!templateId.isNullOrBlank()) dao.getTemplate(templateId) else null
+        if (templateId != null && template == null) {
+            return Result.failure(IllegalStateException("Template no longer exists."))
+        }
+
+        // Authoritative backend calculation: NEVER trust client creditCost or template prompt/model!
+        val effectiveModelId = if (template != null) {
+            template.modelId
+        } else if (settings?.allowUserModelSelection != false && !requestedModelId.isNullOrBlank()) {
+            requestedModelId
+        } else {
+            dao.observeAllModels().first().firstOrNull {
+                it.enabled && if (generationType == GenerationType.IMAGE_TO_IMAGE) it.defaultForI2i else it.defaultForT2i
+            }?.id ?: "model_studio_fast"
+        }
+
+        val model = dao.getModel(effectiveModelId)
+            ?: return Result.failure(IllegalStateException("Selected AI model is unavailable."))
+        if (!model.enabled) {
+            return Result.failure(IllegalStateException("${model.displayName} is currently disabled by admin."))
+        }
+
+        val resMultiplier = OutputResolution.entries.firstOrNull { it.code == resolution }?.multiplier ?: 1
+        val authoritativeCost = if (template != null) template.creditCost else (model.creditCost * resMultiplier).coerceAtLeast(1)
+        val effectivePrompt = if (template != null) {
+            if (userInstruction.isNotBlank()) "${template.prompt}. User refinement: $userInstruction"
+            else template.prompt
+        } else {
+            userPrompt.trim()
+        }
+        if (effectivePrompt.isBlank()) {
+            return Result.failure(IllegalArgumentException("Please enter a prompt or pick a template."))
+        }
+        if (generationType == GenerationType.IMAGE_TO_IMAGE && inputImageUri.isNullOrBlank() && template?.referenceImageUri == null) {
+            return Result.failure(IllegalArgumentException("Please upload a source photograph for Image-to-Image generation."))
+        }
+
+        val jobId = newId("job")
+        val now = System.currentTimeMillis()
+
+        // Step 1: Atomic credit reservation
+        try {
+            db.withTransaction {
+                val wallet = dao.getWallet(uid) ?: throw IllegalStateException("Wallet not found.")
+                val available = wallet.paidCredits + wallet.bonusCredits + wallet.trialCredits
+                if (available < authoritativeCost) {
+                    throw IllegalStateException("Insufficient credits. Need $authoritativeCost, available $available.")
+                }
+                var remaining = authoritativeCost
+                val takeTrial = minOf(wallet.trialCredits, remaining)
+                remaining -= takeTrial
+                val takeBonus = minOf(wallet.bonusCredits, remaining)
+                remaining -= takeBonus
+                val takePaid = minOf(wallet.paidCredits, remaining)
+
+                val newWallet = wallet.copy(
+                    trialCredits = wallet.trialCredits - takeTrial,
+                    bonusCredits = wallet.bonusCredits - takeBonus,
+                    paidCredits = wallet.paidCredits - takePaid,
+                    reservedCredits = wallet.reservedCredits + authoritativeCost,
+                    updatedAt = now
+                )
+                dao.upsertWallet(newWallet)
+                dao.insertTransaction(
+                    CreditTransactionEntity(
+                        id = newId("tx"),
+                        userId = uid,
+                        type = CreditTxType.RESERVE.name,
+                        amount = -authoritativeCost,
+                        previousBalance = available,
+                        newBalance = available - authoritativeCost,
+                        referenceId = jobId,
+                        note = "Reserved for ${template?.name ?: generationType.label}",
+                        status = "RESERVED",
+                        timestamp = now
+                    )
+                )
+                dao.upsertJob(
+                    GenerationJobEntity(
+                        id = jobId,
+                        userId = uid,
+                        templateId = template?.id,
+                        templateName = template?.name ?: "Custom ${generationType.label}",
+                        templateVersion = template?.version ?: 0,
+                        generationType = generationType.name,
+                        prompt = effectivePrompt,
+                        userInstruction = userInstruction.trim(),
+                        inputImageUri = inputImageUri,
+                        outputImageUri = null,
+                        modelId = model.id,
+                        aspectRatio = template?.aspectRatio ?: aspectRatio,
+                        resolution = template?.resolution ?: resolution,
+                        creditCost = authoritativeCost,
+                        estimatedApiCostInr = model.estimatedCostPerGenInr * resMultiplier,
+                        isEstimatedCost = true,
+                        isPreviewPlaceholder = aiRepository.requiresFirebaseSetup,
+                        status = JobStatus.QUEUED.name,
+                        errorMessage = null,
+                        createdAt = now,
+                        completedAt = null
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        return Result.success(jobId)
+    }
+
+    suspend fun processQueuedJob(jobId: String) {
+        val job = dao.getJob(jobId) ?: return
+        if (job.status != JobStatus.QUEUED.name && job.status != JobStatus.PROCESSING.name) return
+        val template = job.templateId?.let { dao.getTemplate(it) }
+        val model = dao.getModel(job.modelId)
+
+        dao.upsertJob(job.copy(status = JobStatus.PROCESSING.name))
+        val aiResult = aiRepository.generate(
+            AiGenerationRequest(
+                jobId = job.id,
+                generationType = GenerationType.entries.firstOrNull { it.name == job.generationType } ?: GenerationType.TEXT_TO_IMAGE,
+                prompt = job.prompt,
+                negativePrompt = template?.negativePrompt.orEmpty(),
+                modelId = job.modelId,
+                aspectRatio = job.aspectRatio,
+                resolution = job.resolution,
+                inputImageUri = job.inputImageUri,
+                templatePreviewUri = template?.previewImageUri
+            )
+        )
+
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val freshJob = dao.getJob(jobId) ?: return@withTransaction
+            if (freshJob.status == JobStatus.CANCELLED.name) return@withTransaction
+            val wallet = dao.getWallet(freshJob.userId)
+
+            aiResult.fold(
+                onSuccess = { response ->
+                    dao.upsertJob(
+                        freshJob.copy(
+                            status = JobStatus.COMPLETED.name,
+                            outputImageUri = response.outputImageUri,
+                            isPreviewPlaceholder = response.isPreviewPlaceholder,
+                            errorMessage = null,
+                            completedAt = now
+                        )
+                    )
+                    if (wallet != null) {
+                        val newReserved = (wallet.reservedCredits - freshJob.creditCost).coerceAtLeast(0)
+                        dao.upsertWallet(wallet.copy(reservedCredits = newReserved, updatedAt = now))
+                        val avail = wallet.paidCredits + wallet.bonusCredits + wallet.trialCredits
+                        dao.insertTransaction(
+                            CreditTransactionEntity(
+                                id = newId("tx"),
+                                userId = freshJob.userId,
+                                type = CreditTxType.DEDUCT.name,
+                                amount = -freshJob.creditCost,
+                                previousBalance = avail + freshJob.creditCost,
+                                newBalance = avail,
+                                referenceId = freshJob.id,
+                                note = "Finalized generation (${freshJob.templateName})",
+                                status = "FINALIZED",
+                                timestamp = now
+                            )
+                        )
+                    }
+                    if (template != null) {
+                        dao.upsertTemplate(template.copy(usageCount = template.usageCount + 1))
+                    }
+                    if (model != null) {
+                        dao.upsertModel(model.copy(totalCalls = model.totalCalls + 1))
+                    }
+                    dao.upsertNotification(
+                        NotificationEntity(
+                            id = newId("notif"),
+                            userId = freshJob.userId,
+                            title = "Creation Ready",
+                            body = "${freshJob.templateName} finished processing.",
+                            category = "GENERATION",
+                            read = false,
+                            timestamp = now
+                        )
+                    )
+                },
+                onFailure = { error ->
+                    dao.upsertJob(
+                        freshJob.copy(
+                            status = JobStatus.FAILED.name,
+                            errorMessage = error.message ?: "Generation failed.",
+                            completedAt = now
+                        )
+                    )
+                    if (wallet != null) {
+                        val prevAvail = wallet.paidCredits + wallet.bonusCredits + wallet.trialCredits
+                        dao.upsertWallet(
+                            wallet.copy(
+                                paidCredits = wallet.paidCredits + freshJob.creditCost,
+                                reservedCredits = (wallet.reservedCredits - freshJob.creditCost).coerceAtLeast(0),
+                                updatedAt = now
+                            )
+                        )
+                        dao.insertTransaction(
+                            CreditTransactionEntity(
+                                id = newId("tx"),
+                                userId = freshJob.userId,
+                                type = CreditTxType.RELEASE.name,
+                                amount = freshJob.creditCost,
+                                previousBalance = prevAvail,
+                                newBalance = prevAvail + freshJob.creditCost,
+                                referenceId = freshJob.id,
+                                note = "Auto-refunded failed job",
+                                status = "REFUNDED",
+                                timestamp = now
+                            )
+                        )
+                    }
+                    if (model != null) {
+                        dao.upsertModel(model.copy(totalCalls = model.totalCalls + 1, failedCalls = model.failedCalls + 1))
+                    }
+                }
+            )
+        }
+    }
+
+    suspend fun deleteJob(jobId: String) {
+        dao.deleteJob(jobId)
+    }
+
+    // ---- Admin Flows ----
+
+    fun observeAllUsers(): Flow<List<UserProfile>> =
+        dao.observeAllUsers().map { list -> list.map { it.toDomain() } }
+
+    fun observeAllWallets(): Flow<List<WalletSummary>> =
+        dao.observeAllWallets().map { list -> list.map { it.toDomain() } }
+
+    fun observeAllTemplates(): Flow<List<StyleTemplate>> =
+        dao.observeAllTemplates().map { list -> list.map { it.toDomain() } }
+
+    fun observeTemplateVersions(templateId: String): Flow<List<TemplateVersionRecord>> =
+        dao.observeTemplateVersions(templateId).map { list -> list.map { it.toDomain() } }
+
+    fun observeAllJobs(): Flow<List<GenerationJob>> =
+        dao.observeAllJobs().map { list -> list.map { it.toDomain() } }
+
+    fun observeAllSubscriptions(): Flow<List<UserSubscription>> =
+        dao.observeAllSubscriptions().map { list -> list.map { it.toDomain() } }
+
+    fun observeAllPayments(): Flow<List<PaymentRecord>> =
+        dao.observeAllPayments().map { list -> list.map { it.toDomain() } }
+
+    fun observeAllRefunds(): Flow<List<RefundRecord>> =
+        dao.observeAllRefunds().map { list -> list.map { it.toDomain() } }
+
+    fun observeAllTransactions(): Flow<List<CreditTransaction>> =
+        dao.observeAllTransactions().map { list -> list.map { it.toDomain() } }
+
+    fun observeAuditLogs(): Flow<List<AdminAuditLog>> =
+        dao.observeAuditLogs().map { list -> list.map { it.toDomain() } }
+
+    suspend fun adminSaveTemplate(
+        adminUid: String,
+        existingId: String?,
+        name: String,
+        description: String,
+        category: String,
+        previewImageUri: String,
+        referenceImageUri: String?,
+        generationType: GenerationType,
+        prompt: String,
+        negativePrompt: String,
+        modelId: String,
+        creditCost: Int,
+        aspectRatio: String,
+        resolution: String,
+        trending: Boolean,
+        status: TemplateStatus,
+        sortOrder: Int
+    ): Result<StyleTemplate> {
+        if (name.isBlank() || prompt.isBlank()) {
+            return Result.failure(IllegalArgumentException("Template name and AI prompt are required."))
+        }
+        val now = System.currentTimeMillis()
+        val prev = existingId?.let { dao.getTemplate(it) }
+        val id = prev?.id ?: newId("tpl")
+        val nextVersion = (prev?.version ?: 0) + 1
+        val entity = TemplateEntity(
+            id = id,
+            name = name.trim(),
+            description = description.trim(),
+            category = category.trim().ifBlank { "Editorial" },
+            previewImageUri = previewImageUri.ifBlank { "res://img_tpl_editorial" },
+            referenceImageUri = referenceImageUri?.takeIf { it.isNotBlank() },
+            generationType = generationType.name,
+            prompt = prompt.trim(),
+            negativePrompt = negativePrompt.trim(),
+            modelId = modelId,
+            creditCost = creditCost.coerceAtLeast(1),
+            aspectRatio = aspectRatio,
+            resolution = resolution,
+            trending = trending,
+            status = status.name,
+            sortOrder = sortOrder,
+            version = nextVersion,
+            usageCount = prev?.usageCount ?: 0,
+            createdAt = prev?.createdAt ?: now,
+            updatedAt = now
+        )
+        db.withTransaction {
+            dao.upsertTemplate(entity)
+            dao.insertTemplateVersion(
+                TemplateVersionEntity(
+                    id = "${id}_v$nextVersion",
+                    templateId = id,
+                    version = nextVersion,
+                    prompt = entity.prompt,
+                    negativePrompt = entity.negativePrompt,
+                    modelId = entity.modelId,
+                    creditCost = entity.creditCost,
+                    aspectRatio = entity.aspectRatio,
+                    resolution = entity.resolution,
+                    savedAt = now,
+                    savedBy = adminUid
+                )
+            )
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    id = newId("log"),
+                    adminUid = adminUid,
+                    action = if (prev == null) "CREATE_TEMPLATE" else "UPDATE_TEMPLATE",
+                    targetCollection = "templates",
+                    targetId = id,
+                    previousValue = prev?.let { "v${it.version} ${it.status}" } ?: "none",
+                    newValue = "v$nextVersion ${entity.status} (${entity.creditCost} cr)",
+                    timestamp = now
+                )
+            )
+        }
+        return Result.success(entity.toDomain())
+    }
+
+    suspend fun adminSetTemplateStatus(adminUid: String, templateId: String, status: TemplateStatus) {
+        val prev = dao.getTemplate(templateId) ?: return
+        val now = System.currentTimeMillis()
+        dao.upsertTemplate(prev.copy(status = status.name, updatedAt = now))
+        dao.insertAuditLog(
+            AdminAuditLogEntity(
+                newId("log"), adminUid, "TEMPLATE_STATUS", "templates", templateId,
+                prev.status, status.name, now
+            )
+        )
+    }
+
+    suspend fun adminToggleTemplateTrending(adminUid: String, templateId: String) {
+        val prev = dao.getTemplate(templateId) ?: return
+        val now = System.currentTimeMillis()
+        dao.upsertTemplate(prev.copy(trending = !prev.trending, updatedAt = now))
+        dao.insertAuditLog(
+            AdminAuditLogEntity(
+                newId("log"), adminUid, "TEMPLATE_TRENDING", "templates", templateId,
+                prev.trending.toString(), (!prev.trending).toString(), now
+            )
+        )
+    }
+
+    suspend fun adminDeleteTemplate(adminUid: String, templateId: String) {
+        val prev = dao.getTemplate(templateId) ?: return
+        dao.deleteTemplate(templateId)
+        dao.insertAuditLog(
+            AdminAuditLogEntity(
+                newId("log"), adminUid, "DELETE_TEMPLATE", "templates", templateId,
+                prev.name, "DELETED", System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun adminUpdateModel(adminUid: String, model: AiModelConfig) {
+        val prev = dao.getModel(model.id) ?: return
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            if (model.defaultForT2i) {
+                dao.observeAllModels().first().filter { it.id != model.id && it.defaultForT2i }.forEach {
+                    dao.upsertModel(it.copy(defaultForT2i = false))
+                }
+            }
+            if (model.defaultForI2i) {
+                dao.observeAllModels().first().filter { it.id != model.id && it.defaultForI2i }.forEach {
+                    dao.upsertModel(it.copy(defaultForI2i = false))
+                }
+            }
+            dao.upsertModel(
+                prev.copy(
+                    enabled = model.enabled,
+                    defaultForT2i = model.defaultForT2i,
+                    defaultForI2i = model.defaultForI2i,
+                    creditCost = model.creditCost.coerceAtLeast(1),
+                    estimatedCostPerGenInr = model.estimatedCostPerGenInr.coerceAtLeast(0.1),
+                    tier = model.tier,
+                    fallbackModelId = model.fallbackModelId
+                )
+            )
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, "UPDATE_MODEL", "ai_models", model.id,
+                    "enabled=${prev.enabled},cost=${prev.creditCost}",
+                    "enabled=${model.enabled},cost=${model.creditCost}",
+                    now
+                )
+            )
+        }
+    }
+
+    suspend fun adminAdjustUserCredits(adminUid: String, userId: String, delta: Int, reason: String): Result<Unit> {
+        if (delta == 0) return Result.failure(IllegalArgumentException("Credit delta cannot be zero."))
+        val now = System.currentTimeMillis()
+        return try {
+            db.withTransaction {
+                val wallet = dao.getWallet(userId) ?: WalletEntity(userId, 0, 0, 0, 0, now)
+                val prevAvail = wallet.paidCredits + wallet.bonusCredits + wallet.trialCredits
+                val updatedBonus = (wallet.bonusCredits + delta).coerceAtLeast(0)
+                val updatedWallet = wallet.copy(bonusCredits = updatedBonus, updatedAt = now)
+                val newAvail = updatedWallet.paidCredits + updatedWallet.bonusCredits + updatedWallet.trialCredits
+                dao.upsertWallet(updatedWallet)
+                dao.insertTransaction(
+                    CreditTransactionEntity(
+                        id = newId("tx"),
+                        userId = userId,
+                        type = CreditTxType.ADMIN_ADJUST.name,
+                        amount = newAvail - prevAvail,
+                        previousBalance = prevAvail,
+                        newBalance = newAvail,
+                        referenceId = adminUid,
+                        note = reason.ifBlank { "Admin adjustment" },
+                        status = "COMPLETED",
+                        timestamp = now
+                    )
+                )
+                dao.insertAuditLog(
+                    AdminAuditLogEntity(
+                        newId("log"), adminUid, "ADJUST_CREDITS", "user_wallets", userId,
+                        prevAvail.toString(), newAvail.toString(), now
+                    )
+                )
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminRefundPayment(adminUid: String, paymentId: String, reason: String): Result<Unit> {
+        if (!BuildConfig.ENABLE_SANDBOX_MODE) {
+            val api = StyleoApiClient.create(context)
+                ?: return Result.failure(IllegalStateException("Live refunds require the production backend (STYLEO_API_BASE_URL)."))
+            val resp = api.adminRefundPayment(paymentId, com.styleoai.app.data.remote.AdminRefundRequestDto(reason))
+            return if (resp.isSuccessful) Result.success(Unit)
+            else Result.failure(IllegalStateException("Refund rejected: HTTP ${resp.code()}"))
+        }
+        val pay = dao.getPayment(paymentId) ?: return Result.failure(IllegalStateException("Payment not found."))
+        if (pay.status == PaymentStatus.REFUNDED.name) {
+            return Result.failure(IllegalStateException("Payment already refunded."))
+        }
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            dao.upsertPayment(pay.copy(status = PaymentStatus.REFUNDED.name))
+            dao.upsertRefund(
+                RefundEntity(
+                    id = newId("ref"),
+                    paymentId = paymentId,
+                    userId = pay.userId,
+                    amountInr = pay.amountInr,
+                    reason = reason.ifBlank { "Admin refund" },
+                    status = "PROCESSED_SANDBOX",
+                    processedBy = adminUid,
+                    timestamp = now
+                )
+            )
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, "REFUND_PAYMENT", "payments", paymentId,
+                    pay.status, "REFUNDED (₹${pay.amountInr})", now
+                )
+            )
+        }
+        return Result.success(Unit)
+    }
+
+    suspend fun adminRefundFailedJob(adminUid: String, jobId: String): Result<Unit> {
+        val job = dao.getJob(jobId) ?: return Result.failure(IllegalStateException("Job not found."))
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val wallet = dao.getWallet(job.userId) ?: return@withTransaction
+            val prev = wallet.paidCredits + wallet.bonusCredits + wallet.trialCredits
+            dao.upsertWallet(
+                wallet.copy(
+                    bonusCredits = wallet.bonusCredits + job.creditCost,
+                    updatedAt = now
+                )
+            )
+            dao.insertTransaction(
+                CreditTransactionEntity(
+                    id = newId("tx"),
+                    userId = job.userId,
+                    type = CreditTxType.REFUND.name,
+                    amount = job.creditCost,
+                    previousBalance = prev,
+                    newBalance = prev + job.creditCost,
+                    referenceId = job.id,
+                    note = "Manual refund for job ${job.id.takeLast(6)}",
+                    status = "COMPLETED",
+                    timestamp = now
+                )
+            )
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, "REFUND_JOB_CREDITS", "generation_jobs", job.id,
+                    job.status, "Refunded ${job.creditCost} cr", now
+                )
+            )
+        }
+        return Result.success(Unit)
+    }
+
+    suspend fun adminSetUserBlocked(adminUid: String, targetUid: String, blocked: Boolean): Result<Unit> {
+        if (adminUid == targetUid) {
+            return Result.failure(IllegalArgumentException("You cannot block your own admin account."))
+        }
+        val user = dao.getUser(targetUid) ?: return Result.failure(IllegalStateException("User not found."))
+        val now = System.currentTimeMillis()
+        val updated = user.copy(active = !blocked, lastActiveAt = user.lastActiveAt)
+        db.withTransaction {
+            dao.upsertUser(updated)
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, if (blocked) "BLOCK_USER" else "UNBLOCK_USER",
+                    "users", targetUid,
+                    "active=${user.active}", "active=${updated.active}", now
+                )
+            )
+        }
+        return Result.success(Unit)
+    }
+
+    suspend fun adminRetryJob(adminUid: String, jobId: String): Result<Unit> {
+        val job = dao.getJob(jobId) ?: return Result.failure(IllegalStateException("Job not found."))
+        if (job.status != JobStatus.FAILED.name && job.status != JobStatus.CANCELLED.name) {
+            return Result.failure(IllegalStateException("Only failed or cancelled jobs can be retried."))
+        }
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            dao.upsertJob(job.copy(status = JobStatus.QUEUED.name, errorMessage = null, completedAt = null))
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, "RETRY_JOB", "generation_jobs", jobId,
+                    job.status, JobStatus.QUEUED.name, now
+                )
+            )
+        }
+        processQueuedJob(jobId)
+        return Result.success(Unit)
+    }
+
+    suspend fun adminSavePlan(adminUid: String, plan: SubscriptionPlan) {
+        val now = System.currentTimeMillis()
+        dao.upsertPlan(
+            SubscriptionPlanEntity(
+                plan.id, plan.name, plan.priceInr, plan.billingFrequency,
+                plan.trialDurationDays, plan.trialCredits, plan.monthlyCredits,
+                plan.authAmountInr, plan.autoPayEnabled, plan.available, plan.features
+            )
+        )
+        dao.insertAuditLog(
+            AdminAuditLogEntity(
+                newId("log"), adminUid, "UPDATE_PLAN", "subscription_plans", plan.id,
+                "config", "₹${plan.priceInr}/${plan.billingFrequency}, trial=${plan.trialDurationDays}d", now
+            )
+        )
+    }
+
+    suspend fun adminSaveSettings(adminUid: String, settings: AppSettings) {
+        val now = System.currentTimeMillis()
+        dao.upsertSettings(
+            AppSettingsEntity(
+                id = "global",
+                maintenanceMode = settings.maintenanceMode,
+                allowUserModelSelection = settings.allowUserModelSelection,
+                freeTrialEnabled = settings.freeTrialEnabled,
+                defaultTrialPlanId = settings.defaultTrialPlanId,
+                rateLimitPerMinute = settings.rateLimitPerMinute,
+                announcementBanner = settings.announcementBanner,
+                supportEmail = settings.supportEmail,
+                minimumAppVersion = settings.minimumAppVersion
+            )
+        )
+        dao.insertAuditLog(
+            AdminAuditLogEntity(
+                newId("log"), adminUid, "UPDATE_SETTINGS", "app_settings", "global",
+                "settings", "maintenance=${settings.maintenanceMode},trial=${settings.freeTrialEnabled}", now
+            )
+        )
+    }
+
+    suspend fun adminBroadcastNotification(adminUid: String, title: String, body: String) {
+        val now = System.currentTimeMillis()
+        dao.upsertNotification(
+            NotificationEntity(newId("notif"), null, title.trim(), body.trim(), "ANNOUNCEMENT", false, now)
+        )
+        dao.insertAuditLog(
+            AdminAuditLogEntity(
+                newId("log"), adminUid, "BROADCAST_NOTIFICATION", "notifications", "all",
+                "none", title.trim(), now
+            )
+        )
+    }
+
+    // ---- Analytics Aggregation from Real DB Records ----
+
+    fun computeAnalytics(
+        range: DateRangeFilter,
+        users: List<UserProfile>,
+        wallets: List<WalletSummary>,
+        jobs: List<GenerationJob>,
+        subs: List<UserSubscription>,
+        payments: List<PaymentRecord>,
+        refunds: List<RefundRecord>,
+        txs: List<CreditTransaction>,
+        customDays: Int = 30
+    ): AnalyticsSnapshot {
+        val now = System.currentTimeMillis()
+        val effectiveDays = when (range) {
+            DateRangeFilter.CUSTOM -> customDays.coerceIn(1, 365)
+            else -> range.days
+        }
+        val cutoff = effectiveDays?.let { now - it * 86_400_000L } ?: 0L
+
+        val fUsers = users.filter { it.createdAt >= cutoff }
+        val fJobs = jobs.filter { it.createdAt >= cutoff }
+        val fPays = payments.filter { it.timestamp >= cutoff }
+        val fRefs = refunds.filter { it.timestamp >= cutoff }
+        val fTxs = txs.filter { it.timestamp >= cutoff }
+
+        val successJobs = fJobs.filter { it.status == JobStatus.COMPLETED }
+        val failedJobs = fJobs.filter { it.status == JobStatus.FAILED }
+        val pendingJobs = fJobs.filter { it.status == JobStatus.QUEUED || it.status == JobStatus.PROCESSING }
+
+        val successPays = fPays.filter { it.status == PaymentStatus.SUCCESS || it.status == PaymentStatus.REFUNDED }
+        val grossRev = successPays.sumOf { it.amountInr }
+        val refundTotal = fRefs.sumOf { it.amountInr }
+        val feesTotal = successPays.sumOf { it.feeInr }
+        val netRev = (grossRev - refundTotal - feesTotal).coerceAtLeast(0.0)
+
+        val totalAiCost = fJobs.sumOf { it.estimatedApiCostInr }
+        val failedCost = failedJobs.sumOf { it.estimatedApiCostInr }
+
+        val trialSubs = subs.count { it.status == SubscriptionStatus.TRIALING }
+        val activeSubs = subs.count { it.status == SubscriptionStatus.ACTIVE }
+        val convertedTotal = activeSubs + trialSubs
+        val convRate = if (convertedTotal > 0) (activeSubs.toDouble() / convertedTotal.toDouble()) * 100.0 else 0.0
+
+        val dayFmt = SimpleDateFormat("MMM d", Locale.US)
+        val bucketCount = when (range) {
+            DateRangeFilter.TODAY, DateRangeFilter.YESTERDAY -> 1
+            DateRangeFilter.LAST_7 -> 7
+            else -> 6
+        }
+        val bucketSpanMs = when (range) {
+            DateRangeFilter.TODAY, DateRangeFilter.YESTERDAY -> 86_400_000L
+            DateRangeFilter.LAST_7 -> 86_400_000L
+            DateRangeFilter.LAST_30 -> 5 * 86_400_000L
+            else -> 14 * 86_400_000L
+        }
+        val trends = (bucketCount - 1 downTo 0).map { i ->
+            val end = now - i * bucketSpanMs
+            val start = end - bucketSpanMs
+            DailyTrendPoint(
+                label = dayFmt.format(Date(end)),
+                generations = fJobs.count { it.createdAt in start..end },
+                revenueInr = successPays.filter { it.timestamp in start..end }.sumOf { it.amountInr },
+                aiCostInr = fJobs.filter { it.createdAt in start..end }.sumOf { it.estimatedApiCostInr },
+                newUsers = fUsers.count { it.createdAt in start..end }
+            )
+        }
+
+        val tplUsage = fJobs.groupingBy { it.templateName }.eachCount().toList().sortedByDescending { it.second }.take(6)
+        val modelUsage = fJobs.groupBy { it.modelId }.map { (modelId, list) ->
+            Triple(modelId, list.size, list.sumOf { it.estimatedApiCostInr })
+        }.sortedByDescending { it.second }
+
+        return AnalyticsSnapshot(
+            totalUsers = users.size,
+            newUsersInRange = fUsers.size,
+            activeUsers = users.count { it.lastActiveAt >= now - 7 * 86_400_000L },
+            trialUsers = trialSubs,
+            paidSubscribers = activeSubs,
+            autoPayAuthorizations = subs.count { it.mandateReference.isNotBlank() },
+            upcomingRenewals = subs.count { it.nextBillingAt != null && it.status != SubscriptionStatus.CANCELLED },
+            cancelledSubscriptions = subs.count { it.status == SubscriptionStatus.CANCELLED },
+            expiredSubscriptions = subs.count { it.status == SubscriptionStatus.EXPIRED },
+            trialToPaidRate = convRate,
+            totalGenerations = fJobs.size,
+            successfulGenerations = successJobs.size,
+            failedGenerations = failedJobs.size,
+            pendingJobs = pendingJobs.size,
+            t2iCount = fJobs.count { it.generationType == GenerationType.TEXT_TO_IMAGE },
+            i2iCount = fJobs.count { it.generationType == GenerationType.IMAGE_TO_IMAGE },
+            grossRevenueInr = grossRev,
+            refundTotalInr = refundTotal,
+            providerFeesInr = feesTotal,
+            netRevenueInr = netRev,
+            subscriptionRevenueInr = successPays.filter { it.kind != PaymentKind.CREDIT_PACKAGE }.sumOf { it.amountInr },
+            packageRevenueInr = successPays.filter { it.kind == PaymentKind.CREDIT_PACKAGE }.sumOf { it.amountInr },
+            successfulPayments = fPays.count { it.status == PaymentStatus.SUCCESS },
+            failedPayments = fPays.count { it.status == PaymentStatus.FAILED },
+            totalAiExpenseInr = totalAiCost,
+            avgCostPerGenInr = if (fJobs.isNotEmpty()) totalAiCost / fJobs.size else 0.0,
+            costPerSuccessInr = if (successJobs.isNotEmpty()) totalAiCost / successJobs.size else 0.0,
+            failedGenCostInr = failedCost,
+            estimatedGrossProfitInr = netRev - totalAiCost,
+            totalCreditsIssued = fTxs.filter { it.amount > 0 }.sumOf { it.amount },
+            totalCreditsUsed = fTxs.filter { it.type == CreditTxType.DEDUCT }.sumOf { kotlin.math.abs(it.amount) },
+            remainingPaidCredits = wallets.sumOf { it.paidCredits },
+            remainingBonusCredits = wallets.sumOf { it.bonusCredits },
+            remainingTrialCredits = wallets.sumOf { it.trialCredits },
+            templateUsage = tplUsage,
+            modelUsage = modelUsage,
+            dailyTrend = trends
+        )
+    }
+
+    fun exportReportFile(snapshot: AnalyticsSnapshot, range: DateRangeFilter, format: String): File {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val safeRange = range.label.lowercase(Locale.US).replace(" ", "_")
+        val ext = if (format.equals("XLSX", true)) "xls" else "csv"
+        val file = File(dir, "styleoai_report_${safeRange}.$ext")
+
+        if (ext == "xls") {
+            // Excel-compatible SpreadsheetML XML workbook (opens cleanly in Excel / Sheets without heavy Apache POI dependency)
+            val sb = StringBuilder()
+            sb.appendLine("""<?xml version="1.0"?>""")
+            sb.appendLine("""<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">""")
+            sb.appendLine("""<Worksheet ss:Name="StyleoAI Report"><Table>""")
+            fun row(metric: String, value: String, note: String = "") {
+                sb.appendLine("""<Row><Cell><Data ss:Type="String">$metric</Data></Cell><Cell><Data ss:Type="String">$value</Data></Cell><Cell><Data ss:Type="String">$note</Data></Cell></Row>""")
+            }
+            row("Metric", "Value", "Source Note")
+            row("Date Range", range.label, "Local Database")
+            row("Total Users", snapshot.totalUsers.toString(), "Actual")
+            row("New Users", snapshot.newUsersInRange.toString(), "Actual")
+            row("Total Generations", snapshot.totalGenerations.toString(), "Actual")
+            row("Successful Generations", snapshot.successfulGenerations.toString(), "Actual")
+            row("Failed Generations", snapshot.failedGenerations.toString(), "Actual")
+            row("Gross Revenue (INR)", "%.2f".format(snapshot.grossRevenueInr), "Local Sandbox")
+            row("Refunds (INR)", "%.2f".format(snapshot.refundTotalInr), "Local Sandbox")
+            row("Net Revenue (INR)", "%.2f".format(snapshot.netRevenueInr), "Local Sandbox")
+            row("AI Expense (INR)", "%.2f".format(snapshot.totalAiExpenseInr), "Estimated")
+            row("Estimated Profit (INR)", "%.2f".format(snapshot.estimatedGrossProfitInr), "Estimated")
+            row("Credits Issued", snapshot.totalCreditsIssued.toString(), "Ledger")
+            row("Credits Used", snapshot.totalCreditsUsed.toString(), "Ledger")
+            sb.appendLine("""</Table></Worksheet></Workbook>""")
+            file.writeText(sb.toString())
+        } else {
+            val csv = buildString {
+                appendLine("Metric,Value,Source")
+                appendLine("Date Range,\"${range.label}\",Local DB")
+                appendLine("Total Users,${snapshot.totalUsers},Actual")
+                appendLine("New Users,${snapshot.newUsersInRange},Actual")
+                appendLine("Active Users,${snapshot.activeUsers},Actual")
+                appendLine("Trial Users,${snapshot.trialUsers},Actual")
+                appendLine("Paid Subscribers,${snapshot.paidSubscribers},Actual")
+                appendLine("Total Generations,${snapshot.totalGenerations},Actual")
+                appendLine("Successful Generations,${snapshot.successfulGenerations},Actual")
+                appendLine("Failed Generations,${snapshot.failedGenerations},Actual")
+                appendLine("Gross Revenue INR,${"%.2f".format(snapshot.grossRevenueInr)},Sandbox")
+                appendLine("Refunds INR,${"%.2f".format(snapshot.refundTotalInr)},Sandbox")
+                appendLine("Net Revenue INR,${"%.2f".format(snapshot.netRevenueInr)},Sandbox")
+                appendLine("AI API Expense INR,${"%.2f".format(snapshot.totalAiExpenseInr)},Estimated")
+                appendLine("Estimated Profit INR,${"%.2f".format(snapshot.estimatedGrossProfitInr)},Estimated")
+                appendLine("Total Credits Issued,${snapshot.totalCreditsIssued},Ledger")
+                appendLine("Total Credits Used,${snapshot.totalCreditsUsed},Ledger")
+            }
+            file.writeText(csv)
+        }
+        return file
+    }
+
+    private fun newId(prefix: String) = "${prefix}_${UUID.randomUUID().toString().take(10)}"
+}

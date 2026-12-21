@@ -327,13 +327,18 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             override fun onVerificationFailed(e: FirebaseException) {
-                val friendlyMessage = when (e) {
-                    is FirebaseAuthInvalidCredentialsException ->
+                val raw = e.localizedMessage.orEmpty()
+                val friendlyMessage = when {
+                    e is FirebaseAuthInvalidCredentialsException ->
                         "Invalid phone number or app credentials (check SHA-1/SHA-256 registration in Firebase Console)."
-                    is FirebaseTooManyRequestsException ->
+                    e is FirebaseTooManyRequestsException ->
                         "SMS quota or rate limit exceeded for this device/project. Try again later."
+                    raw.contains("recaptcha", ignoreCase = true) ||
+                        raw.contains("play integrity", ignoreCase = true) ||
+                        raw.contains("app identifier", ignoreCase = true) ->
+                        "Phone verification requires Play Integrity API or SHA-1/SHA-256 fingerprints registered for com.styleoai.app in styleoai-dev."
                     else ->
-                        e.localizedMessage ?: "Phone verification failed. Ensure Phone Auth is enabled in Firebase Console."
+                        raw.ifBlank { "Phone verification failed. Ensure Phone Auth is enabled in Firebase Console." }
                 }
                 _authState.update {
                     it.copy(isLoading = false, error = friendlyMessage)

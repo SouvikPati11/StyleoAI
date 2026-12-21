@@ -5,6 +5,7 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -22,48 +23,139 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode google-services.json (when secret is configured)
+      - name: Restore & validate google-services.json
+        id: firebase_config
         env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "created_from_secret=true" >> "$GITHUB_OUTPUT"
+            echo "Loaded app/google-services.json from GOOGLE_SERVICES_JSON secret."
+          elif [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d ' \t\r\n' | base64 --decode > app/google-services.json
+            echo "created_from_secret=true" >> "$GITHUB_OUTPUT"
+            echo "Loaded app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
+          elif [ -f app/google-services.json ]; then
+            echo "created_from_secret=false" >> "$GITHUB_OUTPUT"
+            echo "Using existing app/google-services.json from repository."
+          else
+            echo "::error::Missing Firebase configuration. Add GitHub Secret GOOGLE_SERVICES_JSON (raw JSON) or GOOGLE_SERVICES_JSON_BASE64."
+            exit 1
           fi
 
-      - name: Build Debug APK & Run Unit Tests
+          python3 -c '
+          import json, sys
+          try:
+              with open("app/google-services.json", "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception:
+              print("::error::app/google-services.json is not valid JSON.", file=sys.stderr)
+              sys.exit(1)
+          proj = (data.get("project_info") or {}).get("project_id", "")
+          pkgs = [
+              ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name", "")
+              for c in (data.get("client") or [])
+          ]
+          if proj != "styleoai-dev":
+              print(f"::error::Unexpected Firebase project_id: {proj!r} (expected styleoai-dev).", file=sys.stderr)
+              sys.exit(1)
+          if "com.styleoai.app" not in pkgs:
+              print("::error::Firebase configuration does not include package_name com.styleoai.app.", file=sys.stderr)
+              sys.exit(1)
+          print("Validated Firebase configuration: project_id=styleoai-dev, package_name=com.styleoai.app")
+          '
+
+      - name: Prepare debug.keystore for debugConfig
+        id: debug_keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -f debug.keystore ]; then
+            echo "created_in_ci=false" >> "$GITHUB_OUTPUT"
+            echo "Using existing debug.keystore."
+          elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > debug.keystore
+            echo "created_in_ci=true" >> "$GITHUB_OUTPUT"
+            echo "Restored debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
+          else
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -noprompt
+            echo "created_in_ci=true" >> "$GITHUB_OUTPUT"
+            echo "Generated temporary CI debug.keystore matching debugConfig."
+          fi
+
+      - name: Run Unit Tests & Build Debug APK
         env:
           STYLEO_API_BASE_URL: ${{ secrets.STYLEO_API_BASE_URL }}
         run: |
           chmod +x gradlew
           ./gradlew :app:testDebugUnitTest :app:assembleDebug
 
+      - name: Verify Debug APK (existence, package ID, signature, size)
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          SIZE_BYTES=$(stat -c '%s' "$APK")
+          echo "Debug APK path: $APK"
+          echo "Debug APK size: $SIZE_BYTES bytes ($(du -h "$APK" | cut -f1))"
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$AAPT2" ]; then
+            PKG=$("$AAPT2" dump badging "$APK" | awk -F"'" '/package: name=/{print $2}')
+            echo "Verified package ID: $PKG"
+            test "$PKG" = "com.styleoai.app"
+          fi
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK" | head -n 6
+          fi
+
       - name: Upload Debug APK Artifact
-        if: ${{ hashFiles('app/build/outputs/apk/debug/*.apk') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: styleoai-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: StyleoAI-Debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
-      - name: Build Signed Release AAB (when signing secrets exist)
-        if: ${{ env.KEYSTORE_BASE64 != '' }}
+      - name: Build Signed Release AAB (only when release signing secrets exist)
         env:
           KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           STYLEO_API_BASE_URL: ${{ secrets.STYLEO_API_BASE_URL }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
-          export KEYSTORE_PATH="$(pwd)/my-upload-key.jks"
-          ./gradlew :app:bundleRelease
-          rm -f my-upload-key.jks
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > my-upload-key.jks
+            export KEYSTORE_PATH="$(pwd)/my-upload-key.jks"
+            ./gradlew :app:bundleRelease
+            rm -f my-upload-key.jks
+          else
+            echo "Release signing secrets not configured; skipping release AAB build."
+          fi
 
       - name: Upload Release AAB Artifact
         if: ${{ hashFiles('app/build/outputs/bundle/release/*.aab') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: styleoai-release-aab
+          name: StyleoAI-Release-AAB
           path: app/build/outputs/bundle/release/*.aab
 
-      - name: Clean temporary config files
+      - name: Clean temporary CI secrets & keystores
         if: always()
-        run: rm -f app/google-services.json my-upload-key.jks
+        run: |
+          if [ "${{ steps.firebase_config.outputs.created_from_secret }}" = "true" ]; then
+            rm -f app/google-services.json
+          fi
+          if [ "${{ steps.debug_keystore.outputs.created_in_ci }}" = "true" ]; then
+            rm -f debug.keystore
+          fi
+          rm -f my-upload-key.jks

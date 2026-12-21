@@ -14,11 +14,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21 (required by Robolectric 4.16.1 for Android SDK 36)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -94,22 +94,25 @@ jobs:
             echo "Generated temporary CI debug.keystore matching debugConfig."
           fi
 
-      - name: Run Unit Tests & Build Debug APK
+      - name: Build Debug APK
         env:
           STYLEO_API_BASE_URL: ${{ secrets.STYLEO_API_BASE_URL }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:assembleDebug
+          ./gradlew :app:assembleDebug
 
       - name: Verify Debug APK (existence, package ID, signature, size)
+        id: verify_apk
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK"
           SIZE_BYTES=$(stat -c '%s' "$APK")
+          SIZE_HUMAN=$(du -h "$APK" | cut -f1)
           echo "Debug APK path: $APK"
-          echo "Debug APK size: $SIZE_BYTES bytes ($(du -h "$APK" | cut -f1))"
+          echo "Debug APK size: $SIZE_BYTES bytes ($SIZE_HUMAN)"
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1)
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          PKG=""
           if [ -n "$AAPT2" ]; then
             PKG=$("$AAPT2" dump badging "$APK" | awk -F"'" '/package: name=/{print $2}')
             echo "Verified package ID: $PKG"
@@ -118,13 +121,56 @@ jobs:
           if [ -n "$APKSIGNER" ]; then
             "$APKSIGNER" verify --verbose "$APK" | head -n 6
           fi
+          echo "apk_verified=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Debug APK Verified"
+            echo "- **Package**: \`${PKG:-com.styleoai.app}\`"
+            echo "- **Size**: \`$SIZE_BYTES\` bytes (\`$SIZE_HUMAN\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run Unit Tests
+        id: unit_tests
+        run: ./gradlew :app:testDebugUnitTest
+
+      - name: Summarize Unit Test Results
+        if: always()
+        run: |
+          {
+            echo "### Unit Test Result"
+            echo "- **Status**: \`${{ steps.unit_tests.outcome }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -d app/build/test-results/testDebugUnitTest ]; then
+            python3 -c '
+          import glob, xml.etree.ElementTree as ET, os
+          summary_path = os.environ["GITHUB_STEP_SUMMARY"]
+          with open(summary_path, "a", encoding="utf-8") as out:
+              for path in sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")):
+                  root = ET.parse(path).getroot()
+                  name = root.attrib.get("name", "unknown")
+                  tests = root.attrib.get("tests", "0")
+                  failures = root.attrib.get("failures", "0")
+                  errors = root.attrib.get("errors", "0")
+                  out.write(f"- **{name}**: tests={tests}, failures={failures}, errors={errors}\n")
+          '
+          fi
 
       - name: Upload Debug APK Artifact
+        if: always() && steps.verify_apk.outputs.apk_verified == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: StyleoAI-Debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Upload Unit Test Reports (on failure)
+        if: failure() && steps.unit_tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: StyleoAI-Unit-Test-Reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
 
       - name: Build Signed Release AAB (only when release signing secrets exist)
         env:

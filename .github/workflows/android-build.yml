@@ -64,6 +64,15 @@ jobs:
           if "com.styleoai.app" not in pkgs:
               print("::error::Firebase configuration does not include package_name com.styleoai.app.", file=sys.stderr)
               sys.exit(1)
+          has_web_oauth = any(
+              oc.get("client_type") == 3 and bool(oc.get("client_id"))
+              for c in (data.get("client") or [])
+              for oc in (c.get("oauth_client") or [])
+          )
+          if not has_web_oauth:
+              print("::warning::No Web OAuth client (client_type=3) found in google-services.json. Update GOOGLE_SERVICES_JSON secret with the latest file for Google Sign-In.")
+          else:
+              print("Validated Web OAuth client (client_type=3) is present for Google Sign-In.")
           print("Validated Firebase configuration: project_id=styleoai-dev, package_name=com.styleoai.app")
           '
 

@@ -52,7 +52,9 @@ app.get('/health', (_req, res) => {
 app.post('/api/v1/auth/session', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.user!.uid;
   const isAdmin = req.user!.admin === true;
-  const phone = req.user!.phone_number || '';
+  const email = req.user!.email || '';
+  const photoUrl = typeof req.user!.picture === 'string' ? req.user!.picture : null;
+  const tokenDisplayName = typeof req.user!.name === 'string' ? req.user!.name.trim() : '';
   const userRef = db.doc(`users/${uid}`);
   const walletRef = db.doc(`user_wallets/${uid}`);
 
@@ -60,15 +62,24 @@ app.post('/api/v1/auth/session', requireAuth, async (req: AuthedRequest, res: Re
     const snap = await tx.get(userRef);
     if (snap.exists) {
       const existing = snap.data()!;
-      tx.update(userRef, { lastActiveAt: serverTimestamp() });
-      return { uid, ...existing, role: isAdmin ? 'ADMIN' : 'USER' };
+      const updates: Record<string, unknown> = { lastActiveAt: serverTimestamp() };
+      if (email && existing.email !== email) updates.email = email;
+      if (photoUrl && existing.photoUrl !== photoUrl) updates.photoUrl = photoUrl;
+      tx.update(userRef, updates);
+      return {
+        uid,
+        ...existing,
+        email: email || existing.email || '',
+        photoUrl: photoUrl || existing.photoUrl || null,
+        role: isAdmin ? 'ADMIN' : 'USER', // Server-issued Custom Claim ONLY
+      };
     }
     const created = {
       uid,
-      phoneNumber: phone,
-      countryCode: '',
-      displayName: phone ? `Creator ${phone.slice(-4)}` : 'Creator',
-      role: isAdmin ? 'ADMIN' : 'USER', // Server-assigned ONLY
+      email,
+      photoUrl,
+      displayName: tokenDisplayName || (email ? email.split('@')[0] : 'Creator'),
+      role: isAdmin ? 'ADMIN' : 'USER', // Server-assigned ONLY — never based on email
       notificationsEnabled: true,
       trialEligible: !isAdmin,
       active: true,

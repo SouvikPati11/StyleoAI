@@ -1,13 +1,13 @@
 <resources>
     <string name="app_name">StyleoAI</string>
     <string name="login_tagline">AI Photo Studio &amp; Creative Engine</string>
-    <string name="login_subtitle">Sign in with your mobile number to create, edit, and manage studio-grade AI photography.</string>
-    <string name="btn_send_otp">Send OTP</string>
-    <string name="btn_verify_otp">Verify &amp; Continue</string>
-    <string name="btn_change_number">Change Number</string>
-    <string name="btn_resend_otp">Resend OTP</string>
+    <string name="login_subtitle">Sign in with your Google account to create, edit, and manage studio-grade AI photography.</string>
+    <string name="btn_continue_with_google">Continue with Google</string>
+    <string name="google_sign_in_loading">Signing in…</string>
+    <string name="google_auth_notice_connected">Protected by Google Sign-In, Firebase Auth &amp; App Check (%1$s).</string>
+    <string name="google_auth_notice_unconfigured">Google Sign-In &amp; App Check activate once google-services.json is connected.</string>
     <string name="ai_firebase_required_banner">AI generation requires Firebase AI Logic. Showing clearly labeled preview output until Firebase is enabled.</string>
-    <string name="sandbox_mode_notice">Local sandbox mode — OTP, AutoPay mandate, and live cloud sync activate once Firebase and Razorpay backend are connected.</string>
+    <string name="sandbox_mode_notice">Local sandbox mode — AutoPay mandate and live cloud sync activate once Firebase and Razorpay backend are connected.</string>
     <string name="nav_home">Home</string>
     <string name="nav_explore">Explore</string>
     <string name="nav_create">Create</string>

@@ -16,9 +16,6 @@ interface StyleoDao {
     @Query("SELECT * FROM users WHERE uid = :uid LIMIT 1")
     suspend fun getUser(uid: String): UserEntity?
 
-    @Query("SELECT * FROM users WHERE phoneNumber = :phone AND countryCode = :countryCode LIMIT 1")
-    suspend fun getUserByPhone(countryCode: String, phone: String): UserEntity?
-
     @Query("SELECT * FROM users ORDER BY createdAt DESC")
     fun observeAllUsers(): Flow<List<UserEntity>>
 

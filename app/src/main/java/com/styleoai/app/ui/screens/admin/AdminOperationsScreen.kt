@@ -156,7 +156,7 @@ fun AdminOperationsScreen(
             when (section) {
                 AdminSection.USERS -> {
                     val filteredUsers = users.filter { u ->
-                        val qMatch = search.isBlank() || u.displayName.contains(search, true) || u.phoneNumber.contains(search, true)
+                        val qMatch = search.isBlank() || u.displayName.contains(search, true) || u.email.contains(search, true)
                         val cMatch = when (filterChip) {
                             "Active" -> u.active
                             "Blocked" -> !u.active
@@ -184,7 +184,7 @@ fun AdminOperationsScreen(
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(user.displayName, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
-                                        Text("${user.countryCode} ${user.phoneNumber}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily), color = c.textSecondary)
+                                        Text(user.accountLabel, style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily), color = c.textSecondary)
                                     }
                                     StatusBadge(
                                         if (user.active) user.role.name else "BLOCKED",
@@ -410,7 +410,7 @@ fun AdminOperationsScreen(
         ModalBottomSheet(onDismissRequest = { detailUser = null }, containerColor = c.cardElevated) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(user.displayName, style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
-                Text("${user.countryCode} ${user.phoneNumber} · Role: ${user.role.name} · ${if (user.active) "Active" else "Blocked"}", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
+                Text("${user.accountLabel} · Role: ${user.role.name} · ${if (user.active) "Active" else "Blocked"}", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
                 Text("Wallet: ${w?.availableCredits ?: 0} cr (Paid ${w?.paidCredits ?: 0} · Bonus ${w?.bonusCredits ?: 0} · Trial ${w?.trialCredits ?: 0})", style = MaterialTheme.typography.labelMedium, color = c.warning)
                 Text("Subscription: ${sub?.planName ?: "None"} (${sub?.status?.label ?: "Free"})", style = MaterialTheme.typography.bodySmall, color = c.textPrimary)
                 HorizontalDivider(color = c.border)

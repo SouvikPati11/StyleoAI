@@ -1,9 +1,6 @@
 package com.styleoai.app.ui.navigation
 
 import android.Manifest
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -48,12 +45,6 @@ import com.styleoai.app.ui.theme.*
 import com.styleoai.app.viewmodel.StyleoViewModel
 import kotlinx.coroutines.launch
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
 private data class NavTab(
     val label: String,
     val selectedIcon: ImageVector,
@@ -89,7 +80,6 @@ fun StyleoNavApp(viewModel: StyleoViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* Granted or gracefully ignored */ }
@@ -135,13 +125,7 @@ fun StyleoNavApp(viewModel: StyleoViewModel) {
                 currentUser == null -> {
                     LoginScreen(
                         state = authState,
-                        onCountryCodeChange = viewModel::updateCountryCode,
-                        onPhoneChange = viewModel::updatePhoneNumber,
-                        onOtpChange = viewModel::updateOtpCode,
-                        onSendOtp = { viewModel.sendOtp(activity) },
-                        onVerifyOtp = viewModel::verifyOtp,
-                        onChangeNumber = viewModel::changePhoneNumber,
-                        onResendOtp = { viewModel.resendOtp(activity) }
+                        onContinueWithGoogle = { viewModel.continueWithGoogle(context) }
                     )
                 }
                 currentUser!!.role == UserRole.ADMIN -> {

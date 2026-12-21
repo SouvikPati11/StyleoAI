@@ -25,7 +25,8 @@ data class SessionResponseDto(
 
 data class RemoteUserDto(
     val uid: String,
-    val phoneNumber: String? = null,
+    val email: String? = null,
+    val photoUrl: String? = null,
     val displayName: String? = null,
     val role: String = "USER",
     val notificationsEnabled: Boolean = true,

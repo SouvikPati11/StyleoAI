@@ -85,7 +85,7 @@ fun AdminDashboardScreen(
                             color = c.textPrimary
                         )
                         Text(
-                            "${adminUser.countryCode} ${adminUser.phoneNumber} · Live DB Metrics",
+                            "${adminUser.accountLabel} · Live DB Metrics",
                             style = MaterialTheme.typography.bodySmall,
                             color = c.textSecondary,
                             maxLines = 1,
@@ -324,7 +324,7 @@ fun AdminDashboardScreen(
                                 icon = Icons.Outlined.PersonAdd,
                                 accent = BrandIndigo,
                                 title = "User: ${u.displayName}",
-                                subtitle = "${u.countryCode} ${u.phoneNumber} · ${u.role.name}",
+                                subtitle = "${u.accountLabel} · ${u.role.name}",
                                 trailing = formatTimestamp(u.createdAt)
                             )
                         }

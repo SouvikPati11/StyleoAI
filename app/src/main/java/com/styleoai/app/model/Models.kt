@@ -87,8 +87,8 @@ enum class DateRangeFilter(val label: String, val days: Int?) {
 
 data class UserProfile(
     val uid: String,
-    val phoneNumber: String,
-    val countryCode: String,
+    val email: String,
+    val photoUrl: String?,
     val displayName: String,
     val role: UserRole,
     val notificationsEnabled: Boolean,
@@ -96,7 +96,10 @@ data class UserProfile(
     val active: Boolean,
     val createdAt: Long,
     val lastActiveAt: Long
-)
+) {
+    val accountLabel: String
+        get() = email.ifBlank { displayName }
+}
 
 data class WalletSummary(
     val userId: String,
@@ -348,21 +351,4 @@ data class DailyTrendPoint(
     val revenueInr: Double,
     val aiCostInr: Double,
     val newUsers: Int
-)
-
-data class CountryCodeOption(
-    val iso: String,
-    val dialCode: String,
-    val name: String,
-    val flag: String
-)
-
-val SUPPORTED_COUNTRIES = listOf(
-    CountryCodeOption("IN", "+91", "India", "IN"),
-    CountryCodeOption("US", "+1", "United States", "US"),
-    CountryCodeOption("GB", "+44", "United Kingdom", "GB"),
-    CountryCodeOption("AE", "+971", "UAE", "AE"),
-    CountryCodeOption("SG", "+65", "Singapore", "SG"),
-    CountryCodeOption("AU", "+61", "Australia", "AU"),
-    CountryCodeOption("CA", "+1", "Canada", "CA")
 )

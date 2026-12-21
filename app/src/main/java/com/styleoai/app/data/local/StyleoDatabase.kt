@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.styleoai.app.BuildConfig
 
 @Database(
@@ -25,7 +27,7 @@ import com.styleoai.app.BuildConfig
         AppSettingsEntity::class,
         AdminAuditLogEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class StyleoDatabase : RoomDatabase() {
@@ -35,6 +37,35 @@ abstract class StyleoDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: StyleoDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS users_new (
+                        uid TEXT NOT NULL PRIMARY KEY,
+                        email TEXT NOT NULL DEFAULT '',
+                        photoUrl TEXT,
+                        displayName TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        notificationsEnabled INTEGER NOT NULL,
+                        trialEligible INTEGER NOT NULL,
+                        active INTEGER NOT NULL,
+                        createdAt INTEGER NOT NULL,
+                        lastActiveAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO users_new (uid, email, photoUrl, displayName, role, notificationsEnabled, trialEligible, active, createdAt, lastActiveAt)
+                    SELECT uid, '', NULL, displayName, role, notificationsEnabled, trialEligible, active, createdAt, lastActiveAt FROM users
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE users")
+                db.execSQL("ALTER TABLE users_new RENAME TO users")
+            }
+        }
+
         fun getInstance(context: Context): StyleoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -42,6 +73,7 @@ abstract class StyleoDatabase : RoomDatabase() {
                     StyleoDatabase::class.java,
                     "styleoai_local_studio.db"
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
@@ -316,8 +348,8 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
             dao.upsertUser(
                 UserEntity(
                     uid = adminUid,
-                    phoneNumber = "9000000001",
-                    countryCode = "+91",
+                    email = "admin-sandbox@local.invalid",
+                    photoUrl = null,
                     displayName = "Styleo Admin",
                     role = "ADMIN",
                     notificationsEnabled = true,

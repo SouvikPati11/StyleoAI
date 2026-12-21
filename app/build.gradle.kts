@@ -121,9 +121,9 @@ dependencies {
   implementation(libs.firebase.auth)
   implementation(libs.firebase.storage)
   implementation(libs.firebase.messaging)
-  // implementation(libs.androidx.credentials)
-  // implementation(libs.androidx.credentials.play.services)
-  // implementation(libs.googleid)
+  implementation(libs.androidx.credentials)
+  implementation(libs.androidx.credentials.play.services)
+  implementation(libs.googleid)
   // implementation(libs.firebase.appcheck.recaptcha) // Unused: debug uses debug provider, release uses Play Integrity
   releaseImplementation(libs.firebase.appcheck.playintegrity)
   debugImplementation(libs.firebase.appcheck.debug)

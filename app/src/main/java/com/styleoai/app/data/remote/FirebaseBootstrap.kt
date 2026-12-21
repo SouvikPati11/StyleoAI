@@ -14,7 +14,9 @@ import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.storage.storage
 import com.google.firebase.storage.storageMetadata
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
@@ -127,7 +129,47 @@ object FirebaseBootstrap {
         }
     }
 
+    suspend fun readUserProfileDoc(context: Context, uid: String): Map<String, Any?>? {
+        val db = firestoreOrNull(context) ?: return null
+        return runCatching {
+            val snap = db.document("users/$uid").get().await()
+            if (snap.exists()) snap.data else null
+        }.getOrNull()
+    }
+
+    suspend fun updateOwnProfileInFirestore(
+        context: Context,
+        uid: String,
+        displayName: String,
+        notificationsEnabled: Boolean
+    ) {
+        val db = firestoreOrNull(context) ?: return
+        val safeName = displayName.trim().take(80)
+        if (safeName.length < 2) return
+        runCatching {
+            db.document("users/$uid").update(
+                mapOf(
+                    "displayName" to safeName,
+                    "notificationsEnabled" to notificationsEnabled,
+                    "lastActiveAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
+    }
+
+    suspend fun touchLastActiveInFirestore(context: Context, uid: String) {
+        val db = firestoreOrNull(context) ?: return
+        runCatching {
+            db.document("users/$uid").update(
+                mapOf("lastActiveAt" to FieldValue.serverTimestamp())
+            ).await()
+        }
+    }
+
     suspend fun signOut(context: Context) {
-        runCatching { authOrNull(context)?.signOut() }
+        withContext(NonCancellable) {
+            GoogleAuthManager.clearCredentialState(context)
+            runCatching { authOrNull(context)?.signOut() }
+        }
     }
 }

@@ -4,8 +4,8 @@ import com.styleoai.app.model.*
 
 fun UserEntity.toDomain() = UserProfile(
     uid = uid,
-    phoneNumber = phoneNumber,
-    countryCode = countryCode,
+    email = email,
+    photoUrl = photoUrl,
     displayName = displayName,
     role = if (role == "ADMIN") UserRole.ADMIN else UserRole.USER,
     notificationsEnabled = notificationsEnabled,

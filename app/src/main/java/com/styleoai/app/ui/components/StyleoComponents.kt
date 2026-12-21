@@ -111,7 +111,7 @@ fun StyleoBrandLogoMark(
 }
 
 /**
- * Flowing layered lavender/violet bottom waves for Login & OTP screens.
+ * Flowing layered lavender/violet bottom waves for the Login screen.
  */
 @Composable
 fun WavyLoginBackdrop(

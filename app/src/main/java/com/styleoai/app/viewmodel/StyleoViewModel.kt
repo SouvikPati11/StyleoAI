@@ -1,38 +1,27 @@
 package com.styleoai.app.viewmodel
 
-import android.app.Activity
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.google.firebase.FirebaseException
-import com.google.firebase.FirebaseTooManyRequestsException
-import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
-import com.google.firebase.auth.PhoneAuthCredential
-import com.google.firebase.auth.PhoneAuthOptions
-import com.google.firebase.auth.PhoneAuthProvider
 import com.styleoai.app.BuildConfig
 import com.styleoai.app.data.local.SessionStore
 import com.styleoai.app.data.local.StyleoDatabase
 import com.styleoai.app.data.remote.FirebaseBootstrap
+import com.styleoai.app.data.remote.GoogleAuthManager
+import com.styleoai.app.data.remote.GoogleSignInResult
 import com.styleoai.app.data.remote.StyleoApiClient
 import com.styleoai.app.data.repository.PreviewPlaceholderAiRepository
 import com.styleoai.app.data.repository.ProductionAiRepository
 import com.styleoai.app.data.repository.StyleoRepository
 import com.styleoai.app.model.*
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 data class AuthFlowState(
-    val countryCode: CountryCodeOption = SUPPORTED_COUNTRIES.first(),
-    val phoneNumber: String = "",
-    val otpSent: Boolean = false,
-    val otpCode: String = "",
-    val resendSeconds: Int = 0,
     val isLoading: Boolean = false,
     val error: String? = null,
     val infoMessage: String? = null
@@ -218,16 +207,12 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
         repository.computeAnalytics(DateRangeFilter.LAST_30, emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
     )
 
-    private var storedVerificationId: String? = null
-    private var storedResendToken: PhoneAuthProvider.ForceResendingToken? = null
-
     init {
         viewModelScope.launch {
             repository.initialize()
             val fbUser = FirebaseBootstrap.authOrNull(getApplication())?.currentUser
-            if (fbUser != null && activeUid.value == null) {
-                val phone = fbUser.phoneNumber.orEmpty()
-                repository.syncAuthenticatedFirebaseSession("", phone)
+            if (fbUser != null) {
+                repository.syncAuthenticatedFirebaseSession()
                 FirebaseBootstrap.fetchAndSyncFcmToken(getApplication())
             }
             _isBootstrapping.value = false
@@ -237,190 +222,60 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
     fun clearToast() { _toastMessage.value = null }
     private fun showToast(msg: String) { _toastMessage.value = msg }
 
-    // ---- Auth Actions ----
-    fun updateCountryCode(option: CountryCodeOption) {
-        _authState.update { it.copy(countryCode = option, error = null) }
+    // ---- Google Sign-In Actions ----
+    fun clearAuthError() {
+        _authState.update { it.copy(error = null, infoMessage = null) }
     }
 
-    fun updatePhoneNumber(value: String) {
-        _authState.update { it.copy(phoneNumber = value.filter { ch -> ch.isDigit() }.take(15), error = null) }
-    }
-
-    fun updateOtpCode(value: String) {
-        _authState.update { it.copy(otpCode = value.filter { ch -> ch.isDigit() }.take(6), error = null) }
-    }
-
-    fun sendOtp(activity: Activity? = null) {
-        val state = _authState.value
-        val cleanedPhone = state.phoneNumber.filter { it.isDigit() }
-        if (cleanedPhone.length < 7) {
-            _authState.update { it.copy(error = "Please enter a valid mobile number.") }
-            return
-        }
-        val auth = FirebaseBootstrap.authOrNull(getApplication())
-        if (auth == null) {
-            _authState.update {
-                it.copy(
-                    isLoading = false,
-                    error = "Firebase is not initialized. Verify app/google-services.json matches com.styleoai.app."
-                )
-            }
-            return
-        }
-        if (activity == null) {
-            _authState.update {
-                it.copy(
-                    isLoading = false,
-                    error = "Activity context required for Firebase Phone Auth verification."
-                )
-            }
-            return
-        }
-
-        val e164Phone = "${state.countryCode.dialCode}$cleanedPhone"
-        _authState.update { it.copy(isLoading = true, error = null, infoMessage = null) }
-
-        val optionsBuilder = PhoneAuthOptions.newBuilder(auth)
-            .setPhoneNumber(e164Phone)
-            .setTimeout(60L, TimeUnit.SECONDS)
-            .setActivity(activity)
-            .setCallbacks(createPhoneAuthCallbacks(state.countryCode.dialCode, cleanedPhone))
-
-        PhoneAuthProvider.verifyPhoneNumber(optionsBuilder.build())
-    }
-
-    fun changePhoneNumber() {
-        storedVerificationId = null
-        storedResendToken = null
-        _authState.update { it.copy(otpSent = false, otpCode = "", error = null, infoMessage = null, resendSeconds = 0, isLoading = false) }
-    }
-
-    fun resendOtp(activity: Activity? = null) {
-        val state = _authState.value
-        if (state.resendSeconds > 0) return
-        val auth = FirebaseBootstrap.authOrNull(getApplication())
-        val cleanedPhone = state.phoneNumber.filter { it.isDigit() }
-        if (auth == null || activity == null) {
-            _authState.update { it.copy(error = "Unable to resend OTP without active Firebase session.") }
-            return
-        }
-        val e164Phone = "${state.countryCode.dialCode}$cleanedPhone"
-        _authState.update { it.copy(isLoading = true, error = null) }
-
-        val optionsBuilder = PhoneAuthOptions.newBuilder(auth)
-            .setPhoneNumber(e164Phone)
-            .setTimeout(60L, TimeUnit.SECONDS)
-            .setActivity(activity)
-            .setCallbacks(createPhoneAuthCallbacks(state.countryCode.dialCode, cleanedPhone))
-        storedResendToken?.let { optionsBuilder.setForceResendingToken(it) }
-
-        PhoneAuthProvider.verifyPhoneNumber(optionsBuilder.build())
-    }
-
-    private fun createPhoneAuthCallbacks(
-        countryCode: String,
-        cleanedPhone: String
-    ): PhoneAuthProvider.OnVerificationStateChangedCallbacks {
-        return object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
-            override fun onVerificationCompleted(credential: PhoneAuthCredential) {
-                signInWithPhoneCredential(credential, countryCode, cleanedPhone)
-            }
-
-            override fun onVerificationFailed(e: FirebaseException) {
-                val raw = e.localizedMessage.orEmpty()
-                val friendlyMessage = when {
-                    e is FirebaseAuthInvalidCredentialsException ->
-                        "Invalid phone number or app credentials (check SHA-1/SHA-256 registration in Firebase Console)."
-                    e is FirebaseTooManyRequestsException ->
-                        "SMS quota or rate limit exceeded for this device/project. Try again later."
-                    raw.contains("recaptcha", ignoreCase = true) ||
-                        raw.contains("play integrity", ignoreCase = true) ||
-                        raw.contains("app identifier", ignoreCase = true) ->
-                        "Phone verification requires Play Integrity API or SHA-1/SHA-256 fingerprints registered for com.styleoai.app in styleoai-dev."
-                    else ->
-                        raw.ifBlank { "Phone verification failed. Ensure Phone Auth is enabled in Firebase Console." }
-                }
-                _authState.update {
-                    it.copy(isLoading = false, error = friendlyMessage)
-                }
-            }
-
-            override fun onCodeSent(
-                verificationId: String,
-                token: PhoneAuthProvider.ForceResendingToken
-            ) {
-                storedVerificationId = verificationId
-                storedResendToken = token
-                _authState.update {
-                    it.copy(
-                        isLoading = false,
-                        otpSent = true,
-                        resendSeconds = 60,
-                        error = null,
-                        infoMessage = "Verification code sent to ${it.countryCode.dialCode} $cleanedPhone."
-                    )
-                }
-                startOtpCountdown()
-            }
-        }
-    }
-
-    private fun startOtpCountdown() {
+    fun continueWithGoogle(context: Context) {
+        if (_authState.value.isLoading) return
         viewModelScope.launch {
-            while (_authState.value.resendSeconds > 0 && _authState.value.otpSent) {
-                delay(1000L)
-                _authState.update { it.copy(resendSeconds = (it.resendSeconds - 1).coerceAtLeast(0)) }
-            }
-        }
-    }
-
-    fun verifyOtp() {
-        val state = _authState.value
-        if (state.otpCode.length != 6) {
-            _authState.update { it.copy(error = "Enter the 6-digit OTP code.") }
-            return
-        }
-        val verificationId = storedVerificationId
-        if (verificationId.isNullOrBlank()) {
-            _authState.update { it.copy(error = "Verification session expired. Please resend OTP.") }
-            return
-        }
-        val credential = PhoneAuthProvider.getCredential(verificationId, state.otpCode)
-        signInWithPhoneCredential(
-            credential = credential,
-            countryCode = state.countryCode.dialCode,
-            cleanedPhone = state.phoneNumber.filter { it.isDigit() }
-        )
-    }
-
-    private fun signInWithPhoneCredential(
-        credential: PhoneAuthCredential,
-        countryCode: String,
-        cleanedPhone: String
-    ) {
-        val auth = FirebaseBootstrap.authOrNull(getApplication()) ?: return
-        viewModelScope.launch {
-            _authState.update { it.copy(isLoading = true, error = null) }
+            _authState.update { it.copy(isLoading = true, error = null, infoMessage = null) }
             try {
-                auth.signInWithCredential(credential).await()
-                val sessionResult = repository.syncAuthenticatedFirebaseSession(countryCode, cleanedPhone)
-                sessionResult.fold(
-                    onSuccess = {
-                        storedVerificationId = null
-                        storedResendToken = null
-                        _trialPopupDismissedThisSession.value = false
-                        _authState.value = AuthFlowState()
-                        launch { FirebaseBootstrap.fetchAndSyncFcmToken(getApplication()) }
-                    },
-                    onFailure = { e ->
-                        _authState.update { it.copy(isLoading = false, error = e.message ?: "Account sync failed.") }
+                when (val result = GoogleAuthManager.signInWithGoogle(context)) {
+                    is GoogleSignInResult.Success -> {
+                        repository.syncAuthenticatedFirebaseSession().fold(
+                            onSuccess = {
+                                _trialPopupDismissedThisSession.value = false
+                                _authState.value = AuthFlowState()
+                                launch { FirebaseBootstrap.fetchAndSyncFcmToken(getApplication()) }
+                            },
+                            onFailure = { e ->
+                                _authState.update {
+                                    it.copy(
+                                        isLoading = false,
+                                        error = e.message ?: "Account synchronization failed. Please try again."
+                                    )
+                                }
+                            }
+                        )
                     }
-                )
+                    is GoogleSignInResult.Cancelled -> {
+                        _authState.update {
+                            it.copy(
+                                isLoading = false,
+                                error = null,
+                                infoMessage = "Sign-in cancelled. Tap Continue with Google to try again."
+                            )
+                        }
+                    }
+                    is GoogleSignInResult.Error -> {
+                        _authState.update {
+                            it.copy(
+                                isLoading = false,
+                                error = result.message,
+                                infoMessage = null
+                            )
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _authState.update {
                     it.copy(
                         isLoading = false,
-                        error = e.localizedMessage ?: "Invalid OTP code. Please try again."
+                        error = e.localizedMessage ?: "Google Sign-In failed. Please try again."
                     )
                 }
             }

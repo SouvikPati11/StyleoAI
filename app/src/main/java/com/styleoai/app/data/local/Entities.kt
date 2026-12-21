@@ -6,8 +6,8 @@ import androidx.room.PrimaryKey
 @Entity(tableName = "users")
 data class UserEntity(
     @PrimaryKey val uid: String,
-    val phoneNumber: String,
-    val countryCode: String,
+    val email: String = "",
+    val photoUrl: String? = null,
     val displayName: String,
     val role: String,
     val notificationsEnabled: Boolean,

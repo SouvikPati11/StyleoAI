@@ -33,14 +33,11 @@ class StyleoRepository(
         seedInitialCatalogIfNeeded(dao)
     }
 
-    // ---- Auth / OTP (Strict production enforcement; sandbox OTP allowed ONLY in debug) ----
+    // ---- Auth / Google Sign-In (Role strictly from server-issued Firebase Custom Claims) ----
 
-    suspend fun syncAuthenticatedFirebaseSession(
-        countryCode: String,
-        rawPhone: String
-    ): Result<UserProfile> {
+    suspend fun syncAuthenticatedFirebaseSession(): Result<UserProfile> {
         val fbUser = FirebaseBootstrap.authOrNull(context)?.currentUser
-            ?: return Result.failure(IllegalStateException("Firebase Phone Auth session missing."))
+            ?: return Result.failure(IllegalStateException("Google Sign-In session missing."))
         val api = StyleoApiClient.create(context)
         val serverAdmin = FirebaseBootstrap.isCurrentUserAdmin(context)
 
@@ -49,27 +46,61 @@ class StyleoRepository(
         } else {
             null
         }
+        val firestoreDoc = if (remoteUser == null) {
+            FirebaseBootstrap.readUserProfileDoc(context, fbUser.uid)
+        } else {
+            null
+        }
+
+        // Security invariant: NEVER grant ADMIN privileges based on email address or domain.
         val role = when {
             remoteUser?.role == "ADMIN" || serverAdmin -> "ADMIN"
             else -> "USER"
         }
-        val active = remoteUser?.active ?: true
+        val active = remoteUser?.active ?: (firestoreDoc?.get("active") as? Boolean ?: true)
         if (!active) {
             FirebaseBootstrap.signOut(context)
             return Result.failure(IllegalStateException("This account is blocked. Please contact support."))
         }
 
+        val googleEmail = fbUser.email?.trim().orEmpty()
+        val email = remoteUser?.email?.takeIf { it.isNotBlank() }
+            ?: (firestoreDoc?.get("email") as? String)?.takeIf { it.isNotBlank() }
+            ?: googleEmail
+        val photoUrl = remoteUser?.photoUrl?.takeIf { it.isNotBlank() }
+            ?: (firestoreDoc?.get("photoUrl") as? String)?.takeIf { it.isNotBlank() }
+            ?: fbUser.photoUrl?.toString()
+        val existingLocal = dao.getUser(fbUser.uid)
+        val displayName = remoteUser?.displayName?.takeIf { it.isNotBlank() }
+            ?: (firestoreDoc?.get("displayName") as? String)?.takeIf { it.isNotBlank() }
+            ?: fbUser.displayName?.takeIf { it.isNotBlank() }
+            ?: existingLocal?.displayName?.takeIf { it.isNotBlank() }
+            ?: email.substringBefore("@").takeIf { it.isNotBlank() }
+            ?: "Creator"
+        val notificationsEnabled = remoteUser?.notificationsEnabled
+            ?: (firestoreDoc?.get("notificationsEnabled") as? Boolean)
+            ?: existingLocal?.notificationsEnabled
+            ?: true
+        val trialEligible = remoteUser?.trialEligible
+            ?: (firestoreDoc?.get("trialEligible") as? Boolean)
+            ?: (role != "ADMIN")
+
+        // Best-effort owner-scoped update on existing Firestore user doc (rule allows lastActiveAt)
+        if (firestoreDoc != null) {
+            FirebaseBootstrap.touchLastActiveInFirestore(context, fbUser.uid)
+        }
+
         val now = System.currentTimeMillis()
         val profile = UserEntity(
             uid = fbUser.uid,
-            phoneNumber = rawPhone.filter { it.isDigit() },
-            countryCode = countryCode,
-            displayName = remoteUser?.displayName ?: "Creator ${rawPhone.filter { it.isDigit() }.takeLast(4)}",
+            email = email,
+            photoUrl = photoUrl,
+            displayName = displayName,
             role = role,
-            notificationsEnabled = remoteUser?.notificationsEnabled ?: true,
-            trialEligible = remoteUser?.trialEligible ?: (role != "ADMIN"),
+            notificationsEnabled = notificationsEnabled,
+            trialEligible = trialEligible,
             active = true,
-            createdAt = dao.getUser(fbUser.uid)?.createdAt ?: now,
+            createdAt = existingLocal?.createdAt ?: now,
             lastActiveAt = now
         )
         dao.upsertUser(profile)
@@ -78,82 +109,6 @@ class StyleoRepository(
         }
         sessionStore.setActiveUid(profile.uid)
         return Result.success(profile.toDomain())
-    }
-
-    suspend fun authenticateWithPhoneOtp(
-        countryCode: String,
-        rawPhone: String,
-        otp: String
-    ): Result<UserProfile> {
-        val cleanedPhone = rawPhone.filter { it.isDigit() }
-        if (cleanedPhone.length < 7 || cleanedPhone.length > 15) {
-            return Result.failure(IllegalArgumentException("Enter a valid mobile number."))
-        }
-        if (otp.length != 6 || !otp.all { it.isDigit() }) {
-            return Result.failure(IllegalArgumentException("Enter the 6-digit OTP code."))
-        }
-        if (!BuildConfig.ENABLE_SANDBOX_MODE) {
-            return Result.failure(
-                IllegalStateException(
-                    "Sandbox OTP is disabled in release builds. Configure Firebase Phone Auth (app/google-services.json) to sign in."
-                )
-            )
-        }
-        // Debug-only local sandbox fallback when Firebase is not yet attached.
-        val now = System.currentTimeMillis()
-        val existing = dao.getUserByPhone(countryCode, cleanedPhone)
-        if (existing != null && !existing.active) {
-            return Result.failure(IllegalStateException("This account is blocked. Please contact support."))
-        }
-        val user = if (existing != null) {
-            val updated = existing.copy(lastActiveAt = now)
-            dao.upsertUser(updated)
-            updated
-        } else {
-            val newUid = "usr_${UUID.randomUUID().toString().take(8)}"
-            val created = UserEntity(
-                uid = newUid,
-                phoneNumber = cleanedPhone,
-                countryCode = countryCode,
-                displayName = "Creator ${cleanedPhone.takeLast(4)}",
-                role = "USER", // Never self-assign ADMIN on client registration
-                notificationsEnabled = true,
-                trialEligible = true,
-                active = true,
-                createdAt = now,
-                lastActiveAt = now
-            )
-            db.withTransaction {
-                dao.upsertUser(created)
-                dao.upsertWallet(
-                    WalletEntity(
-                        userId = newUid,
-                        paidCredits = 0,
-                        bonusCredits = 10, // Welcome starter credits for testing studio
-                        trialCredits = 0,
-                        reservedCredits = 0,
-                        updatedAt = now
-                    )
-                )
-                dao.insertTransaction(
-                    CreditTransactionEntity(
-                        id = newId("tx"),
-                        userId = newUid,
-                        type = CreditTxType.BONUS.name,
-                        amount = 10,
-                        previousBalance = 0,
-                        newBalance = 10,
-                        referenceId = "welcome_signup",
-                        note = "Welcome studio credits",
-                        status = "COMPLETED",
-                        timestamp = now
-                    )
-                )
-            }
-            created
-        }
-        sessionStore.setActiveUid(user.uid)
-        return Result.success(user.toDomain())
     }
 
     suspend fun logout() {
@@ -169,6 +124,7 @@ class StyleoRepository(
                 dao.deleteWallet(uid)
                 dao.deleteUser(uid)
             }
+            FirebaseBootstrap.signOut(context)
             sessionStore.setActiveUid(null)
             Result.success(Unit)
         } catch (e: Exception) {
@@ -249,6 +205,7 @@ class StyleoRepository(
         if (trimmed.length < 2) return Result.failure(IllegalArgumentException("Name must be at least 2 characters."))
         val user = dao.getUser(uid) ?: return Result.failure(IllegalStateException("User not found"))
         dao.upsertUser(user.copy(displayName = trimmed, notificationsEnabled = notificationsEnabled, lastActiveAt = System.currentTimeMillis()))
+        FirebaseBootstrap.updateOwnProfileInFirestore(context, uid, trimmed, notificationsEnabled)
         return Result.success(Unit)
     }
 

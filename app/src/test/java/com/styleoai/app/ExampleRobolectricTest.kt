@@ -65,4 +65,36 @@ class ExampleRobolectricTest {
         assertEquals(BillingMode.INDIA_USER_CHOICE_RAZORPAY, releaseWithBackend.mode)
         assertFalse(releaseWithBackend.isLiveCheckoutEnabled)
     }
+
+    @Test
+    fun `google sign in web oauth client id is generated from google services json`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val webClientId = context.getString(R.string.default_web_client_id)
+        assertTrue("Expected default_web_client_id to be non-blank", webClientId.isNotBlank())
+        assertTrue(
+            "Expected valid Google OAuth client ID suffix",
+            webClientId.endsWith(".apps.googleusercontent.com")
+        )
+        assertEquals("Continue with Google", context.getString(R.string.btn_continue_with_google))
+    }
+
+    @Test
+    fun `user profile account label prefers email and falls back to display name`() {
+        val withEmail = com.styleoai.app.model.UserProfile(
+            uid = "u1",
+            email = "creator@example.com",
+            photoUrl = null,
+            displayName = "Alex",
+            role = com.styleoai.app.model.UserRole.USER,
+            notificationsEnabled = true,
+            trialEligible = true,
+            active = true,
+            createdAt = 1L,
+            lastActiveAt = 1L
+        )
+        assertEquals("creator@example.com", withEmail.accountLabel)
+
+        val withoutEmail = withEmail.copy(email = "")
+        assertEquals("Alex", withoutEmail.accountLabel)
+    }
 }

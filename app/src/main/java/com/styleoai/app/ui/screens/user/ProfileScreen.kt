@@ -21,7 +21,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.styleoai.app.model.AppSettings
 import com.styleoai.app.model.AppThemeMode
 import com.styleoai.app.model.UserProfile
@@ -68,7 +70,7 @@ fun ProfileScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
-        // Centered Avatar + Name + Phone matching Reference Image 2
+        // Centered Avatar + Name + Google Account Email
         Column(
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -83,11 +85,20 @@ fun ProfileScreen(
                         .border(3.dp, c.borderStrong, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        user.displayName.take(1).uppercase(),
-                        style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White
-                    )
+                    if (!user.photoUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = user.photoUrl,
+                            contentDescription = "Google profile photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text(
+                            user.displayName.take(1).uppercase(),
+                            style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White
+                        )
+                    }
                 }
                 IconButton(
                     onClick = { editingName = true },
@@ -107,7 +118,7 @@ fun ProfileScreen(
             }
             Text(user.displayName, style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
             Text(
-                "${user.countryCode} ${user.phoneNumber}",
+                user.accountLabel,
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                 color = c.textSecondary
             )

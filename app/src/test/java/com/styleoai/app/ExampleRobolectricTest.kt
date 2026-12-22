@@ -97,4 +97,40 @@ class ExampleRobolectricTest {
         val withoutEmail = withEmail.copy(email = "")
         assertEquals("Alex", withoutEmail.accountLabel)
     }
+
+    @Test
+    fun `google auth manager distinguishes config and provider errors from user cancellation`() {
+        val devConsoleErr = com.styleoai.app.data.remote.GoogleAuthManager.classifyCancellationException(
+            "[28444] Developer console is not set up correctly."
+        )
+        assertTrue(devConsoleErr is com.styleoai.app.data.remote.GoogleSignInResult.Error)
+        assertEquals("28444", (devConsoleErr as com.styleoai.app.data.remote.GoogleSignInResult.Error).diagnosticCode)
+
+        val rateLimitErr = com.styleoai.app.data.remote.GoogleAuthManager.classifyCancellationException(
+            "[28436] Caller has been temporarily blocked."
+        )
+        assertTrue(rateLimitErr is com.styleoai.app.data.remote.GoogleSignInResult.Error)
+        assertEquals("28436", (rateLimitErr as com.styleoai.app.data.remote.GoogleSignInResult.Error).diagnosticCode)
+
+        val reauthErr = com.styleoai.app.data.remote.GoogleAuthManager.classifyCancellationException(
+            "[16] Account reauth failed."
+        )
+        assertTrue(reauthErr is com.styleoai.app.data.remote.GoogleSignInResult.Error)
+
+        val networkErr = com.styleoai.app.data.remote.GoogleAuthManager.classifyCancellationException(
+            "7: Network error occurred"
+        )
+        assertTrue(networkErr is com.styleoai.app.data.remote.GoogleSignInResult.Error)
+
+        val genuineCancel = com.styleoai.app.data.remote.GoogleAuthManager.classifyCancellationException(
+            "activity is cancelled by the user."
+        )
+        assertEquals(com.styleoai.app.data.remote.GoogleSignInResult.Cancelled, genuineCancel)
+
+        val unknownError = com.styleoai.app.data.remote.GoogleAuthManager.classifyCancellationException(
+            "[99999] Unexpected provider state"
+        )
+        assertTrue(unknownError is com.styleoai.app.data.remote.GoogleSignInResult.Error)
+        assertEquals("99999", (unknownError as com.styleoai.app.data.remote.GoogleSignInResult.Error).diagnosticCode)
+    }
 }

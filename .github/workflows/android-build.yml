@@ -97,32 +97,44 @@ jobs:
           print("Validated Google OAuth configuration: Web OAuth client (client_type=3) present.")
           '
 
-      - name: Prepare debug.keystore for debugConfig
+      - name: Restore & validate stable debug.keystore (SHA-1 check)
         id: debug_keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          EXPECTED_DEBUG_SHA1: "65:59:EE:F0:21:FB:15:E3:80:A8:B6:B2:AD:31:C5:88:9B:7A:B8:7C"
         run: |
-          if [ -f debug.keystore ]; then
-            echo "created_in_ci=false" >> "$GITHUB_OUTPUT"
-            echo "Using existing debug.keystore."
-          elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > debug.keystore
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            if ! printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > debug.keystore 2>/dev/null || [ ! -s debug.keystore ]; then
+              rm -f debug.keystore
+              echo "::error::DEBUG_KEYSTORE_BASE64 could not be decoded into a valid debug.keystore file. Re-copy the entire single-line value from debug.keystore.base64."
+              exit 1
+            fi
             echo "created_in_ci=true" >> "$GITHUB_OUTPUT"
             echo "Restored debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
+          elif [ -f debug.keystore ]; then
+            echo "created_in_ci=false" >> "$GITHUB_OUTPUT"
+            echo "Using existing local debug.keystore."
           else
-            keytool -genkeypair \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US" \
-              -noprompt
-            echo "created_in_ci=true" >> "$GITHUB_OUTPUT"
-            echo "Generated temporary CI debug.keystore matching debugConfig."
+            echo "::error::Missing GitHub Secret DEBUG_KEYSTORE_BASE64. Temporary random keystore generation is disabled because Google Sign-In requires the registered SHA-1 ($EXPECTED_DEBUG_SHA1). Add DEBUG_KEYSTORE_BASE64 in GitHub Repository Secrets and re-run."
+            exit 1
           fi
+
+          # Validate keystore integrity and exact SHA-1 without printing secrets or passwords
+          KEYTOOL_OUT=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null) || {
+            echo "::error::debug.keystore is invalid or does not contain alias 'androiddebugkey' with the expected debug configuration."
+            exit 1
+          }
+          ACTUAL_SHA1=$(printf '%s\n' "$KEYTOOL_OUT" | awk '/SHA1:/{print toupper($2); exit}')
+          if [ -z "$ACTUAL_SHA1" ]; then
+            echo "::error::Could not extract SHA-1 fingerprint from debug.keystore."
+            exit 1
+          fi
+          echo "Signing debug.keystore SHA-1 (public fingerprint): $ACTUAL_SHA1"
+          if [ "$ACTUAL_SHA1" != "$EXPECTED_DEBUG_SHA1" ]; then
+            echo "::error::debug.keystore SHA-1 mismatch! Expected $EXPECTED_DEBUG_SHA1, got $ACTUAL_SHA1. Google Sign-In will fail with [28444]. Verify DEBUG_KEYSTORE_BASE64 matches the keystore registered in Firebase Console (styleoai-dev)."
+            exit 1
+          fi
+          echo "Verified debug.keystore matches expected Firebase OAuth SHA-1 fingerprint."
 
       - name: Verify default_web_client_id generation
         run: |
@@ -161,12 +173,20 @@ jobs:
           fi
           if [ -n "$APKSIGNER" ]; then
             "$APKSIGNER" verify --verbose "$APK" | head -n 6
+            APK_SHA1_HEX=$("$APKSIGNER" verify --print-certs "$APK" | awk -F': ' '/certificate SHA-1 digest:/{print toupper($NF); exit}')
+            EXPECTED_HEX="6559EEF021FB15E380A8B6B2AD31C5889B7AB87C"
+            if [ -z "$APK_SHA1_HEX" ] || [ "$APK_SHA1_HEX" != "$EXPECTED_HEX" ]; then
+              echo "::error::Built Debug APK SHA-1 (${APK_SHA1_HEX:-missing}) does not match expected Firebase OAuth SHA-1 ($EXPECTED_HEX)."
+              exit 1
+            fi
+            echo "Verified built APK signing cert SHA-1 matches Firebase OAuth."
           fi
           echo "apk_verified=true" >> "$GITHUB_OUTPUT"
           {
             echo "### Debug APK Verified"
             echo "- **Package**: \`${PKG:-com.styleoai.app}\`"
             echo "- **Size**: \`$SIZE_BYTES\` bytes (\`$SIZE_HUMAN\`)"
+            echo "- **Signing SHA-1 Match**: \`65:59:EE:F0:...:B8:7C\` verified"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run Unit Tests

@@ -34,7 +34,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.styleoai.app.BuildConfig
+import com.styleoai.app.data.remote.StyleoApiClient
 import com.styleoai.app.model.AppThemeMode
+import com.styleoai.app.model.StyleTemplate
 import com.styleoai.app.model.UserRole
 import com.styleoai.app.ui.components.PulsingStudioLoader
 import com.styleoai.app.ui.components.StyleoBrandLogoMark
@@ -68,7 +71,7 @@ private val ADMIN_BOTTOM_SECTIONS = listOf(
     AdminSection.SETTINGS
 )
 
-private enum class UserOverlay { NONE, RESULT, WALLET, SUBSCRIPTION }
+private enum class UserOverlay { NONE, TEMPLATE_DETAIL, RESULT, WALLET, SUBSCRIPTION }
 
 @Composable
 fun StyleoNavApp(viewModel: StyleoViewModel) {
@@ -162,20 +165,60 @@ private fun UserShell(viewModel: StyleoViewModel) {
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var overlay by remember { mutableStateOf(UserOverlay.NONE) }
+    var selectedTemplate by remember { mutableStateOf<StyleTemplate?>(null) }
     val activeUser = user ?: return
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == 0 || selectedTab == 1) {
+            viewModel.refreshTemplates()
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(c.background)) {
         val useRail = maxWidth >= 600.dp
 
         when (overlay) {
+            UserOverlay.TEMPLATE_DETAIL -> {
+                val liveTemplate = selectedTemplate?.let { sel ->
+                    templates.firstOrNull { it.id == sel.id } ?: sel
+                }
+                if (liveTemplate == null) {
+                    overlay = UserOverlay.NONE
+                } else {
+                    TemplateGenerationScreen(
+                        template = liveTemplate,
+                        draft = draft,
+                        wallet = wallet,
+                        models = models,
+                        isFavorite = favorites.contains(liveTemplate.id),
+                        isAdminTestMode = false,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onUpdateDraft = viewModel::updateDraft,
+                        onGenerate = {
+                            viewModel.submitGeneration {
+                                overlay = UserOverlay.RESULT
+                            }
+                        },
+                        onOpenWallet = { overlay = UserOverlay.WALLET },
+                        onBack = { overlay = UserOverlay.NONE }
+                    )
+                }
+            }
             UserOverlay.RESULT -> GenerationResultScreen(
                 job = activeJob,
                 onBack = { overlay = UserOverlay.NONE },
                 onGenerateAgain = { job ->
-                    viewModel.openGeneratorMode(job.generationType)
-                    viewModel.updateDraft { it.copy(prompt = job.prompt, selectedTemplateId = job.templateId) }
-                    overlay = UserOverlay.NONE
-                    selectedTab = 2
+                    val matchedTpl = job.templateId?.let { id -> templates.firstOrNull { it.id == id } }
+                    if (matchedTpl != null) {
+                        viewModel.openGeneratorWithTemplate(matchedTpl)
+                        selectedTemplate = matchedTpl
+                        overlay = UserOverlay.TEMPLATE_DETAIL
+                    } else {
+                        viewModel.openGeneratorMode(job.generationType)
+                        viewModel.updateDraft { it.copy(prompt = job.prompt, selectedTemplateId = job.templateId) }
+                        overlay = UserOverlay.NONE
+                        selectedTab = 2
+                    }
                 },
                 onDelete = viewModel::deleteJob
             )
@@ -254,7 +297,8 @@ private fun UserShell(viewModel: StyleoViewModel) {
                                     },
                                     onOpenTemplate = { tpl ->
                                         viewModel.openGeneratorWithTemplate(tpl)
-                                        selectedTab = 2
+                                        selectedTemplate = tpl
+                                        overlay = UserOverlay.TEMPLATE_DETAIL
                                     },
                                     onToggleFavorite = viewModel::toggleFavorite,
                                     onOpenJob = { jobId ->
@@ -268,9 +312,10 @@ private fun UserShell(viewModel: StyleoViewModel) {
                                     templates = templates,
                                     favoriteIds = favorites,
                                     onToggleFavorite = viewModel::toggleFavorite,
-                                    onGenerateWithTemplate = { tpl ->
+                                    onOpenTemplate = { tpl ->
                                         viewModel.openGeneratorWithTemplate(tpl)
-                                        selectedTab = 2
+                                        selectedTemplate = tpl
+                                        overlay = UserOverlay.TEMPLATE_DETAIL
                                     }
                                 )
                                 2 -> CreateScreen(
@@ -459,13 +504,18 @@ private fun AdminShell(viewModel: StyleoViewModel) {
     val range by viewModel.reportRange.collectAsStateWithLifecycle()
     val customDays by viewModel.customRangeDays.collectAsStateWithLifecycle()
     val activeJob by viewModel.activeJob.collectAsStateWithLifecycle()
+    val adminWallet by viewModel.wallet.collectAsStateWithLifecycle()
+    val adminDraft by viewModel.generatorDraft.collectAsStateWithLifecycle()
+    val adminFavorites by viewModel.favoriteIds.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
 
     var selectedSection by remember { mutableStateOf(AdminSection.DASHBOARD) }
+    var testTemplate by remember { mutableStateOf<StyleTemplate?>(null) }
     var showTestResult by remember { mutableStateOf(false) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val activeAdmin = adminUser ?: return
+    val isBackendConfigured = remember { StyleoApiClient.isConfigured() }
 
     if (showTestResult) {
         GenerationResultScreen(
@@ -473,6 +523,29 @@ private fun AdminShell(viewModel: StyleoViewModel) {
             onBack = { showTestResult = false },
             onGenerateAgain = { showTestResult = false },
             onDelete = viewModel::deleteJob
+        )
+        return
+    }
+
+    testTemplate?.let { tpl ->
+        val liveTpl = templates.firstOrNull { it.id == tpl.id } ?: tpl
+        TemplateGenerationScreen(
+            template = liveTpl,
+            draft = adminDraft,
+            wallet = adminWallet,
+            models = models,
+            isFavorite = adminFavorites.contains(liveTpl.id),
+            isAdminTestMode = true,
+            onToggleFavorite = viewModel::toggleFavorite,
+            onUpdateDraft = viewModel::updateDraft,
+            onGenerate = {
+                viewModel.submitGeneration {
+                    testTemplate = null
+                    showTestResult = true
+                }
+            },
+            onOpenWallet = { /* Admin wallet managed via Users & Credits */ },
+            onBack = { testTemplate = null }
         )
         return
     }
@@ -491,7 +564,8 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                     onSelectRange = viewModel::setReportRange,
                     onSetCustomDays = viewModel::setCustomRangeDays,
                     onNavigateSection = { selectedSection = it },
-                    onLogout = viewModel::logout
+                    onLogout = viewModel::logout,
+                    isBackendConfigured = isBackendConfigured
                 )
                 AdminSection.TEMPLATES -> AdminTemplatesScreen(
                     templates = templates,
@@ -503,7 +577,7 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                     onDelete = viewModel::adminDeleteTemplate,
                     onTestGenerate = { tpl ->
                         viewModel.openGeneratorWithTemplate(tpl)
-                        viewModel.submitGeneration { showTestResult = true }
+                        testTemplate = tpl
                     }
                 )
                 AdminSection.MODELS -> AdminModelsScreen(
@@ -521,9 +595,11 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                 AdminSection.SETTINGS -> AdminSettingsScreen(
                     settings = settings,
                     themeMode = themeMode,
+                    isBackendConfigured = isBackendConfigured,
                     onThemeChange = viewModel::setThemeMode,
                     onSaveSettings = viewModel::adminSaveSettings,
                     onBroadcast = viewModel::adminBroadcast,
+                    onRefreshTemplates = viewModel::refreshTemplates,
                     onOpenModels = { selectedSection = AdminSection.MODELS },
                     onOpenPayments = { selectedSection = AdminSection.PAYMENTS },
                     onOpenReports = { selectedSection = AdminSection.REPORTS },

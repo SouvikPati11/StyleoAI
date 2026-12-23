@@ -96,12 +96,65 @@ data class AdminCreditAdjustDto(
 
 data class AdminRefundRequestDto(val reason: String)
 
+data class TemplateDto(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val category: String = "Editorial",
+    val previewImageUri: String = "res://img_tpl_editorial",
+    val referenceImageUri: String? = null,
+    val generationType: String = "BOTH",
+    val prompt: String = "",
+    val negativePrompt: String = "",
+    val modelId: String = "model_studio_fast",
+    val creditCost: Int = 3,
+    val aspectRatio: String = "3:4",
+    val resolution: String = "1K",
+    val trending: Boolean = false,
+    val status: String = "PUBLISHED",
+    val sortOrder: Int = 100,
+    val version: Int = 1,
+    val usageCount: Int = 0
+)
+
+data class TemplatesListResponseDto(
+    val templates: List<TemplateDto> = emptyList()
+)
+
+data class AdminTemplateSaveDto(
+    val id: String? = null,
+    val name: String,
+    val description: String,
+    val category: String,
+    val previewImageUri: String,
+    val referenceImageUri: String? = null,
+    val generationType: String,
+    val prompt: String,
+    val negativePrompt: String,
+    val modelId: String,
+    val creditCost: Int,
+    val aspectRatio: String,
+    val resolution: String,
+    val trending: Boolean,
+    val status: String,
+    val sortOrder: Int
+)
+
+data class AdminTemplateSaveResponseDto(
+    val ok: Boolean = false,
+    val id: String? = null,
+    val version: Int? = null
+)
+
 interface StyleoApiService {
     @POST("api/v1/auth/session")
     suspend fun bootstrapSession(): Response<SessionResponseDto>
 
     @DELETE("api/v1/auth/account")
     suspend fun deleteAccount(): Response<Map<String, Any>>
+
+    @GET("api/v1/templates")
+    suspend fun getPublishedTemplates(): Response<TemplatesListResponseDto>
 
     @POST("api/v1/generations")
     suspend fun createGeneration(@Body request: GenerationRequestDto): Response<GenerationResponseDto>
@@ -120,6 +173,15 @@ interface StyleoApiService {
 
     @POST("api/v1/subscriptions/{id}/cancel")
     suspend fun cancelSubscription(@Path("id") subscriptionId: String): Response<Map<String, Any>>
+
+    @GET("api/v1/admin/templates")
+    suspend fun adminGetAllTemplates(): Response<TemplatesListResponseDto>
+
+    @POST("api/v1/admin/templates")
+    suspend fun adminSaveTemplate(@Body request: AdminTemplateSaveDto): Response<AdminTemplateSaveResponseDto>
+
+    @DELETE("api/v1/admin/templates/{id}")
+    suspend fun adminDeleteTemplate(@Path("id") templateId: String): Response<Map<String, Any>>
 
     @GET("api/v1/admin/reports/summary")
     suspend fun adminReportsSummary(@Query("days") days: Int): Response<Map<String, Any>>

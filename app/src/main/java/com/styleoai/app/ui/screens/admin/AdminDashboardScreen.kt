@@ -40,7 +40,8 @@ fun AdminDashboardScreen(
     onSelectRange: (DateRangeFilter) -> Unit,
     onSetCustomDays: (Int) -> Unit,
     onNavigateSection: (AdminSection) -> Unit,
-    onLogout: () -> Unit
+    onLogout: () -> Unit,
+    isBackendConfigured: Boolean = false
 ) {
     val c = StyleoTheme.colors
     var showCustomDialog by remember { mutableStateOf(false) }
@@ -85,7 +86,8 @@ fun AdminDashboardScreen(
                             color = c.textPrimary
                         )
                         Text(
-                            "${adminUser.accountLabel} · Live DB Metrics",
+                            "${adminUser.accountLabel} · " +
+                                if (isBackendConfigured) "Cloud + Local Metrics" else "Local DB Metrics",
                             style = MaterialTheme.typography.bodySmall,
                             color = c.textSecondary,
                             maxLines = 1,
@@ -352,7 +354,13 @@ fun AdminDashboardScreen(
         }
 
         item {
-            FirebaseNoticeBanner("Metrics reflect real local database records. AI expenses are estimated until live provider billing is connected.")
+            FirebaseNoticeBanner(
+                if (isBackendConfigured) {
+                    "Cloud backend URL configured. Template changes sync via Admin API; metrics combine local cache and synced records."
+                } else {
+                    "Metrics reflect real local Room DB records. Deploy backend and set STYLEO_API_BASE_URL for live cloud sync & Gemini billing."
+                }
+            )
         }
 
         // Quick Module Grid (all 12 modules accessible)

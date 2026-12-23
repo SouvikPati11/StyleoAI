@@ -31,13 +31,12 @@ fun ExploreScreen(
     templates: List<StyleTemplate>,
     favoriteIds: Set<String>,
     onToggleFavorite: (String) -> Unit,
-    onGenerateWithTemplate: (StyleTemplate) -> Unit
+    onOpenTemplate: (StyleTemplate) -> Unit
 ) {
     val c = StyleoTheme.colors
     var search by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("All") }
     var sortBy by remember { mutableStateOf("Trending") }
-    var detailTemplate by remember { mutableStateOf<StyleTemplate?>(null) }
 
     val categories = remember(templates) {
         listOf("All", "Trending", "Favorites") + templates.map { it.category }.distinct().sorted()
@@ -186,72 +185,11 @@ fun ExploreScreen(
                     TemplateCard(
                         template = tpl,
                         isFavorite = favoriteIds.contains(tpl.id),
-                        onClick = { detailTemplate = tpl },
+                        onClick = { onOpenTemplate(tpl) },
                         onToggleFavorite = { onToggleFavorite(tpl.id) },
                         imageHeight = 220.dp
                     )
                 }
-            }
-        }
-    }
-
-    detailTemplate?.let { tpl ->
-        ModalBottomSheet(
-            onDismissRequest = { detailTemplate = null },
-            containerColor = c.cardElevated
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(230.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                ) {
-                    StyleoImage(
-                        uri = tpl.previewImageUri,
-                        contentDescription = tpl.name,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    Box(modifier = Modifier.align(Alignment.TopStart).padding(12.dp)) {
-                        if (tpl.trending) {
-                            FlameTrendingBadge()
-                        } else {
-                            StatusBadge(
-                                text = "v${tpl.version} · ${tpl.generationType.label}",
-                                color = Color.White,
-                                containerColor = Color(0xCC161229)
-                            )
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(tpl.name, style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
-                        Text("${tpl.category} · ${tpl.aspectRatio} · ${tpl.resolution}", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
-                    }
-                    StatusBadge("${tpl.creditCost} Credits", c.warning, c.warningContainer)
-                }
-                Text(tpl.description, style = MaterialTheme.typography.bodyMedium, color = c.textSecondary)
-                GradientButton(
-                    text = "Generate with Template (${tpl.creditCost} cr)",
-                    icon = Icons.Rounded.AutoAwesome,
-                    onClick = {
-                        detailTemplate = null
-                        onGenerateWithTemplate(tpl)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    testTag = "template_detail_generate_button"
-                )
             }
         }
     }

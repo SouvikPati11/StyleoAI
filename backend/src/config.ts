@@ -37,3 +37,4 @@ export const CONFIG = {
 };
 
 export const serverTimestamp = () => admin.firestore.FieldValue.serverTimestamp();
+export const incrementField = (delta: number) => admin.firestore.FieldValue.increment(delta);

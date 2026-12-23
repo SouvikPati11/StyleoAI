@@ -1,0 +1,162 @@
+name: StyleoAI Deploy Admin Function & Rules (styleoai-dev)
+
+# Manual dispatch ONLY — never deploys automatically on push, PR, or schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_project:
+        description: 'Type styleoai-dev to confirm target Firebase project'
+        required: true
+        type: string
+      deploy_target:
+        description: 'Components to deploy (strictly scoped)'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - function_only
+          - rules_only
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: firebase-deploy-styleoai-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Guard target project and compute deploy scope
+        id: guard
+        env:
+          CONFIRM_PROJECT: ${{ inputs.confirm_project }}
+          DEPLOY_TARGET: ${{ inputs.deploy_target }}
+        run: |
+          if [ "$CONFIRM_PROJECT" != "styleoai-dev" ]; then
+            echo "::error::Confirmation mismatch. You must type exactly 'styleoai-dev'."
+            exit 1
+          fi
+          case "$DEPLOY_TARGET" in
+            both)
+              echo "only_target=functions:provisionInitialAdmin,firestore:rules" >> "$GITHUB_OUTPUT"
+              echo "deploy_fn=true" >> "$GITHUB_OUTPUT"
+              ;;
+            function_only)
+              echo "only_target=functions:provisionInitialAdmin" >> "$GITHUB_OUTPUT"
+              echo "deploy_fn=true" >> "$GITHUB_OUTPUT"
+              ;;
+            rules_only)
+              echo "only_target=firestore:rules" >> "$GITHUB_OUTPUT"
+              echo "deploy_fn=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Unsupported deploy_target: $DEPLOY_TARGET"
+              exit 1
+              ;;
+          esac
+
+      - name: Verify keyless Workload Identity secrets are configured
+        env:
+          WIF_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          WIF_SA: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$WIF_PROVIDER" ] || [ -z "$WIF_SA" ]; then
+            echo "::error::Missing required GitHub Actions secrets for keyless Google Cloud authentication: GCP_WORKLOAD_IDENTITY_PROVIDER and/or GCP_DEPLOY_SERVICE_ACCOUNT. This workflow does NOT use FIREBASE_TOKEN or service-account JSON private keys. Follow firebase/WORKLOAD_IDENTITY_SETUP.md once to configure Workload Identity Federation."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate firebase project mapping
+        run: |
+          python3 -c '
+          import json, sys
+          with open("firebase/.firebaserc", "r", encoding="utf-8") as f:
+              rc = json.load(f)
+          default_proj = (rc.get("projects") or {}).get("default")
+          if default_proj != "styleoai-dev":
+              print(f"::error::Unexpected default project in firebase/.firebaserc: {default_proj!r} (expected styleoai-dev).", file=sys.stderr)
+              sys.exit(1)
+          print("Verified firebase/.firebaserc default project is styleoai-dev.")
+          '
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install, test, and build Cloud Function
+        if: steps.guard.outputs.deploy_fn == 'true'
+        working-directory: firebase/functions
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm test
+          npm run build
+
+      - name: Authenticate to Google Cloud (keyless Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: styleoai-dev
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Deploy scoped Firebase components to styleoai-dev
+        id: deploy_firebase
+        working-directory: firebase
+        env:
+          ONLY_TARGET: ${{ steps.guard.outputs.only_target }}
+        run: |
+          echo "Deploying --only $ONLY_TARGET to project styleoai-dev..."
+          npx --yes firebase-tools@15 deploy \
+            --project styleoai-dev \
+            --only "$ONLY_TARGET" \
+            --non-interactive
+
+      - name: Verify provisionInitialAdmin is active in asia-south1
+        id: verify_fn
+        if: steps.guard.outputs.deploy_fn == 'true'
+        working-directory: firebase
+        run: |
+          FN_LIST=$(npx --yes firebase-tools@15 functions:list --project styleoai-dev --json)
+          echo "$FN_LIST" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          results = data.get("result") or []
+          matches = [f for f in results if f.get("id") == "provisionInitialAdmin" and f.get("region") == "asia-south1"]
+          if not matches:
+              print("::error::provisionInitialAdmin was not found in asia-south1 after deploy.", file=sys.stderr)
+              sys.exit(1)
+          fn = matches[0]
+          state = fn.get("state") or fn.get("status") or "UNKNOWN"
+          print(f"Verified function provisionInitialAdmin in asia-south1: state={state}")
+          if str(state).upper() not in ("ACTIVE", "READY"):
+              print(f"::error::Unexpected function state: {state}", file=sys.stderr)
+              sys.exit(1)
+          '
+
+      - name: Write deployment summary
+        if: always()
+        env:
+          ONLY_TARGET: ${{ steps.guard.outputs.only_target }}
+          DEPLOY_STATUS: ${{ steps.deploy_firebase.outcome }}
+          VERIFY_STATUS: ${{ steps.verify_fn.outcome }}
+        run: |
+          {
+            echo "### Firebase Deployment Summary (\`styleoai-dev\`)"
+            echo "- **Scope**: \`$ONLY_TARGET\`"
+            echo "- **Auth Method**: Keyless Workload Identity Federation (OIDC)"
+            echo "- **Deploy Outcome**: \`${DEPLOY_STATUS:-skipped}\`"
+            echo "- **Function Verification**: \`${VERIFY_STATUS:-skipped}\`"
+            echo ""
+            echo "Admin provisioning is **not** complete until you sign into the StyleoAI Android app with Google Sign-In using \`souvikpati22@gmail.com\` and the server-side \`admin: true\` custom claim is verified."
+          } >> "$GITHUB_STEP_SUMMARY"

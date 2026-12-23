@@ -15,6 +15,7 @@ export interface ImageGenerationInput {
   inputImageBase64?: string;
   inputImageMimeType?: string;
   inputImageStoragePath?: string;
+  isTemplateGeneration?: boolean;
 }
 
 export interface ImageGenerationOutput {
@@ -93,6 +94,9 @@ export class GeminiImageProviderAdapter implements ImageProviderAdapter {
     const resolvedModelId = this.resolveModelId(input);
 
     const promptParts = [
+      input.generationType === 'IMAGE_TO_IMAGE' && input.isTemplateGeneration
+        ? 'Transform the provided user photograph according to the following style direction while preserving the main subject identity, facial features, pose, and natural likeness:'
+        : '',
       input.prompt.trim(),
       `Target aspect ratio: ${input.aspectRatio}.`,
       `Target resolution tier: ${input.resolution}.`,

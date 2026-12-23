@@ -1,0 +1,86 @@
+name: StyleoAI Grant Initial Admin (Keyless OIDC)
+
+# Strictly manual trigger only — never runs automatically on push/PR/schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      admin_email:
+        description: 'Target Firebase Auth user email (must already exist)'
+        required: true
+        default: 'souvikpati22@gmail.com'
+        type: string
+      confirm_project:
+        description: 'Type styleoai-dev to confirm target Firebase project'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  grant-admin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard target project confirmation
+        env:
+          CONFIRM_PROJECT: ${{ inputs.confirm_project }}
+          ADMIN_EMAIL: ${{ inputs.admin_email }}
+        run: |
+          if [ "$CONFIRM_PROJECT" != "styleoai-dev" ]; then
+            echo "::error::Confirmation mismatch. You must type exactly 'styleoai-dev'."
+            exit 1
+          fi
+          if ! [[ "$ADMIN_EMAIL" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+            echo "::error::Invalid email format."
+            exit 1
+          fi
+
+      - name: Verify keyless OIDC secrets are configured
+        env:
+          WIF_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          WIF_SA: ${{ secrets.GCP_ADMIN_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$WIF_PROVIDER" ] || [ -z "$WIF_SA" ]; then
+            echo "::error::Keyless Google Cloud OIDC secrets (GCP_WORKLOAD_IDENTITY_PROVIDER and GCP_ADMIN_SERVICE_ACCOUNT) are not configured. No JSON private keys are accepted. Use Cloud Shell one-command script 'bash backend/scripts/grant-admin.sh' instead, or configure Workload Identity Federation first."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (keyless Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_ADMIN_SERVICE_ACCOUNT }}
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Grant and verify admin custom claim
+        working-directory: backend
+        env:
+          FIREBASE_PROJECT_ID: styleoai-dev
+          GOOGLE_CLOUD_PROJECT: styleoai-dev
+          ADMIN_EMAIL: ${{ inputs.admin_email }}
+        run: |
+          OUTPUT=$(npx tsx scripts/set-admin-claim.ts --email "$ADMIN_EMAIL" true)
+          echo "$OUTPUT"
+          {
+            echo "### Initial Admin Claim Verification"
+            echo "- **Project**: \`styleoai-dev\`"
+            echo "- **Custom Claim**: \`{\"admin\": true}\` verified server-side"
+            echo "- **Next Step**: Sign out and sign back in on StyleoAI Android app to refresh ID token."
+          } >> "$GITHUB_STEP_SUMMARY"

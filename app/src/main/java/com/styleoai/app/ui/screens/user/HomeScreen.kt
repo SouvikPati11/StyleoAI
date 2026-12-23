@@ -17,16 +17,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.styleoai.app.R
 import com.styleoai.app.model.*
 import com.styleoai.app.ui.components.*
 import com.styleoai.app.ui.theme.*
@@ -279,111 +275,6 @@ fun HomeScreen(
             }
         }
 
-        // Vibrant Purple Promo Banner with Portrait Thumbnail matching Ref 1 & Ref 2
-        item {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(152.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(BrandHeroGradient)
-                    .clickable(onClick = onOpenExplore)
-            ) {
-                Image(
-                    painter = painterResource(id = R.drawable.img_hero_studio),
-                    contentDescription = "Create stunning AI photos",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .fillMaxHeight()
-                        .width(154.dp)
-                        .clip(RoundedCornerShape(topStart = 42.dp, bottomStart = 42.dp))
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.horizontalGradient(
-                                0.0f to Color(0xFF5B21B6),
-                                0.54f to Color(0xE67C3AED),
-                                0.85f to Color.Transparent
-                            )
-                        )
-                )
-                Column(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(0.62f)
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Turn Your Ideas\ninto Stunning Art",
-                        style = MaterialTheme.typography.titleLarge.copy(
-                            fontWeight = FontWeight.Bold,
-                            lineHeight = 25.sp
-                        ),
-                        color = Color.White
-                    )
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.22f),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = "Explore",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = Color.White
-                            )
-                            Icon(
-                                Icons.AutoMirrored.Rounded.ArrowForward,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Quick Actions (2-column matching Ref 2)
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Quick Actions",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                    color = c.textPrimary
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    QuickActionTile(
-                        title = "Text to Image",
-                        subtitle = "Create from prompt",
-                        icon = Icons.Rounded.AutoFixHigh,
-                        accent = c.primary,
-                        onClick = { onOpenCreateMode(GenerationType.TEXT_TO_IMAGE) },
-                        modifier = Modifier.weight(1f).testTag("home_t2i_button")
-                    )
-                    QuickActionTile(
-                        title = "Image to Image",
-                        subtitle = "Edit your photo",
-                        icon = Icons.Rounded.PhotoFilter,
-                        accent = BrandIndigo,
-                        onClick = { onOpenCreateMode(GenerationType.IMAGE_TO_IMAGE) },
-                        modifier = Modifier.weight(1f).testTag("home_i2i_button")
-                    )
-                }
-            }
-        }
-
         // Trending Templates Strip
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -509,43 +400,6 @@ fun HomeScreen(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun QuickActionTile(
-    title: String,
-    subtitle: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    accent: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val c = StyleoTheme.colors
-    GlassCard(
-        modifier = modifier,
-        backgroundColor = if (c.isDark) c.card else c.primaryContainer.copy(alpha = 0.45f),
-        borderColor = c.border,
-        shape = RoundedCornerShape(18.dp),
-        onClick = onClick
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(accent.copy(alpha = if (c.isDark) 0.24f else 0.16f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(icon, contentDescription = title, tint = accent, modifier = Modifier.size(24.dp))
-            }
-            Text(title, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = c.textPrimary, maxLines = 1)
-            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = c.textSecondary, maxLines = 1)
         }
     }
 }

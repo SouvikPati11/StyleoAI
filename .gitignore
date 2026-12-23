@@ -21,5 +21,7 @@ debug.keystore.base64
 backend/node_modules/
 backend/dist/
 backend/.env
+firebase/functions/node_modules/
+firebase/functions/lib/
 firebase-debug.log
 

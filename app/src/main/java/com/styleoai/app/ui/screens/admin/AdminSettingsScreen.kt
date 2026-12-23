@@ -30,9 +30,11 @@ import com.styleoai.app.ui.theme.*
 fun AdminSettingsScreen(
     settings: AppSettings,
     themeMode: AppThemeMode,
+    isBackendConfigured: Boolean = false,
     onThemeChange: (AppThemeMode) -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
     onBroadcast: (title: String, body: String) -> Unit,
+    onRefreshTemplates: () -> Unit = {},
     onOpenModels: () -> Unit,
     onOpenPayments: () -> Unit,
     onOpenReports: () -> Unit,
@@ -78,7 +80,12 @@ fun AdminSettingsScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text("App Information", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
-                        Text("StyleoAI v${settings.minimumAppVersion} · Sandbox Mode", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
+                        Text(
+                            "StyleoAI v${settings.minimumAppVersion} · " +
+                                if (isBackendConfigured) "Cloud Backend Connected" else "Local DB Mode (Backend URL Unset)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.textSecondary
+                        )
                         Text("Support: ${settings.supportEmail}", style = MaterialTheme.typography.labelSmall, color = c.primary)
                     }
                 }
@@ -119,11 +126,21 @@ fun AdminSettingsScreen(
             GlassCard {
                 AdminSettingLinkRow(Icons.Outlined.Memory, "AI Model Settings", "Adapters, defaults & pricing", onOpenModels)
                 HorizontalDivider(color = c.border)
-                AdminSettingLinkRow(Icons.Outlined.Payments, "Payment Settings", "Razorpay AutoPay & webhook status (Sandbox)", onOpenPayments)
+                AdminSettingLinkRow(
+                    Icons.Outlined.Payments,
+                    "Payment Settings",
+                    if (isBackendConfigured) "Razorpay AutoPay & webhook ledger" else "Awaiting backend URL for live Razorpay",
+                    onOpenPayments
+                )
                 HorizontalDivider(color = c.border)
                 AdminSettingLinkRow(Icons.Outlined.Assessment, "Export Reports", "CSV & Excel workbook download", onOpenReports)
                 HorizontalDivider(color = c.border)
-                AdminSettingLinkRow(Icons.Outlined.Backup, "Backup Database", "Local Room DB active · Cloud Firestore not linked", {})
+                AdminSettingLinkRow(
+                    Icons.Outlined.CloudSync,
+                    "Sync Cloud Templates",
+                    if (isBackendConfigured) "Pull latest templates from backend API" else "Backend URL not set · using local cache",
+                    onRefreshTemplates
+                )
             }
         }
 

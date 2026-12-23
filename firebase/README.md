@@ -21,7 +21,7 @@
 3. Download `google-services.json` and place it at: **`app/google-services.json`** (gitignored for production; supply via GitHub Secret `GOOGLE_SERVICES_JSON_BASE64` in CI).
 
 ## 3. Enable Required Firebase Services
-- **Authentication -> Sign-in method -> Phone**: Enable Phone Auth. Configure SMS region policy (e.g., India `+91`, US `+1`, etc.) and add test phone numbers **only** in the `dev` project.
+- **Authentication -> Sign-in method -> Google**: Enable Google Sign-In (ensure SHA-1 and SHA-256 fingerprints are registered and download the updated `app/google-services.json` containing the Web OAuth client `client_type: 3`).
 - **Firestore Database**: Create database in `asia-south1` (Mumbai) for low latency in India (production mode).
 - **Firebase Storage**: Create default bucket in `asia-south1`.
 - **Firebase App Check**: Register `com.styleoai.app` with **Play Integrity** (release) and **Debug Provider** (dev). Enable Enforcement for Firestore, Storage, and Auth once tested.
@@ -36,11 +36,17 @@ firebase use prod                     # or dev
 firebase deploy --only firestore:rules,firestore:indexes,storage
 ```
 
-## 5. Grant First Admin Custom Claim (Server-Side Only)
-Never hardcode admin phone numbers in the Android APK. After signing into your new project with your admin mobile number, run the trusted backend script using Application Default Credentials (never commit service-account JSONs!):
-```bash
-cd backend
-export GOOGLE_APPLICATION_CREDENTIALS=/secure/path/outside-repo/sa.json
-npx tsx scripts/set-admin-claim.ts <ADMIN_FIREBASE_UID> true
-```
-Sign out and sign back in on the app so the ID token refreshes with `admin: true`.
+## 5. Initial Admin Provisioning (Zero-Manual-Terminal Cloud Function)
+Initial admin provisioning is handled automatically by the **v2 Callable Cloud Function** `provisionInitialAdmin` (`firebase/functions/src/index.ts`, region `asia-south1`). No manual Termux or Cloud Shell `set-admin-claim.ts` execution is required once deployed:
+1. Deploy the function (one-time, requires project **Owner** or **Cloud Functions Developer + IAM Service Account User + Firebase Admin**):
+   ```bash
+   cd firebase
+   firebase deploy --project styleoai-dev --only functions:provisionInitialAdmin,firestore:rules
+   ```
+   *(Or trigger the manual keyless GitHub Actions workflow **StyleoAI Deploy Admin Function** if Workload Identity Federation is configured.)*
+2. Sign into the StyleoAI Android app with Google Sign-In using `souvikpati22@gmail.com`.
+3. The app automatically invokes `provisionInitialAdmin` with **no client email/role payload**; the server verifies your Firebase Auth ID token + canonical `UserRecord` (`emailVerified === true` and exact match to `AUTHORIZED_ADMIN_EMAIL`), sets **only** `{ "admin": true }`, writes Firestore `users/{uid}.role = "ADMIN"`, logs `admin_activity_logs`, locks `system_bootstrap/initial_admin` so no second account can ever bootstrap, and returns verified status.
+4. The app force-refreshes the ID token (`getIdToken(true)`) and routes directly into the **Admin Console**.
+
+> `backend/scripts/set-admin-claim.ts` is retained only as an optional emergency break-glass CLI. Do not download service-account JSON keys.
+

@@ -10,6 +10,7 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.firestore
+import com.google.firebase.functions.functions
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.storage.storage
@@ -69,11 +70,37 @@ object FirebaseBootstrap {
         }.getOrNull()
     }
 
-    suspend fun isCurrentUserAdmin(context: Context): Boolean {
+    suspend fun isCurrentUserAdmin(context: Context, forceRefresh: Boolean = false): Boolean {
         val user = authOrNull(context)?.currentUser ?: return false
         return runCatching {
-            val token = user.getIdToken(false).await()
+            val token = user.getIdToken(forceRefresh).await()
             token.claims["admin"] == true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Invokes the server-side `provisionInitialAdmin` Callable Cloud Function (region `asia-south1`)
+     * with an EMPTY payload — never sends email, UID, or role from the client.
+     * On success, force-refreshes the Firebase ID token and verifies `claims["admin"] == true`.
+     * Silently returns `false` if the caller is unauthorized, not verified, or the function is not deployed yet.
+     */
+    suspend fun requestInitialAdminProvisionAndRefresh(context: Context): Boolean {
+        if (!isConfigured(context)) return false
+        val user = authOrNull(context)?.currentUser ?: return false
+        return runCatching {
+            val result = Firebase.functions("asia-south1")
+                .getHttpsCallable("provisionInitialAdmin")
+                .call()
+                .await()
+            val payload = result.data as? Map<*, *>
+            val approved = payload?.get("admin") == true
+            if (!approved) {
+                false
+            } else {
+                // Always verify against a freshly signed server ID token — never trust callable JSON alone.
+                val refreshed = user.getIdToken(true).await()
+                refreshed.claims["admin"] == true
+            }
         }.getOrDefault(false)
     }
 

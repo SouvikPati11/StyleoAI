@@ -3,7 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import crypto from 'crypto';
 import { z } from 'zod';
-import { authAdmin, CONFIG, db, serverTimestamp } from './config';
+import { authAdmin, CONFIG, db, incrementField, serverTimestamp } from './config';
 import { AuthedRequest, rateLimitPerUser, requireAuth } from './middleware/auth';
 import { imageProvider } from './services/geminiImageService';
 import {
@@ -119,6 +119,20 @@ app.delete('/api/v1/auth/account', requireAuth, async (req: AuthedRequest, res: 
   return res.json({ ok: true });
 });
 
+// ---- Dynamic Published Templates (Protected Prompts Stripped!) ----
+app.get('/api/v1/templates', requireAuth, async (_req: AuthedRequest, res: Response) => {
+  const snap = await db.collection('templates').where('status', '==', 'PUBLISHED').limit(300).get();
+  const templates = snap.docs
+    .map((doc) => {
+      const data = doc.data();
+      // Never expose protected server-side prompts to standard clients
+      const { prompt: _p, negativePrompt: _np, ...publicFields } = data;
+      return { id: doc.id, ...publicFields };
+    })
+    .sort((a: Record<string, unknown>, b: Record<string, unknown>) => Number(a.sortOrder || 100) - Number(b.sortOrder || 100));
+  return res.json({ templates });
+});
+
 // ---- Atomic Credit Reservation + Real Gemini Image Generation ----
 const generationSchema = z.object({
   idempotencyKey: z.string().min(8).max(120).optional(),
@@ -139,8 +153,13 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
   if (!parsed.success) return res.status(400).json({ error: 'Invalid generation request', details: parsed.error.flatten() });
 
   const uid = req.user!.uid;
+  const isAdmin = req.user!.admin === true;
   const body = parsed.data;
   const jobId = `job_${crypto.randomBytes(6).toString('hex')}`;
+
+  if (body.generationType === 'IMAGE_TO_IMAGE' && !body.inputImageBase64 && !body.inputImageStoragePath) {
+    return res.status(400).json({ error: 'SOURCE_IMAGE_REQUIRED' });
+  }
 
   if (body.idempotencyKey) {
     const idemSnap = await db.doc(`idempotency_keys/${uid}_${body.idempotencyKey}`).get();
@@ -159,24 +178,30 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
     providerModelId?: string;
     aspectRatio: string;
     resolution: string;
+    templateId: string | null;
     templateName: string;
     templateVersion: number;
+    isTemplateGeneration: boolean;
   };
 
   try {
     reservedMeta = await db.runTransaction(async (tx) => {
       const settingsSnap = await tx.get(db.doc('app_settings/global'));
-      if (settingsSnap.data()?.maintenanceMode === true) {
+      if (settingsSnap.data()?.maintenanceMode === true && !isAdmin) {
         throw new Error('MAINTENANCE_MODE');
       }
 
       let tplData: FirebaseFirestore.DocumentData | null = null;
       if (body.templateId) {
         const tplSnap = await tx.get(db.doc(`templates/${body.templateId}`));
-        if (!tplSnap.exists || tplSnap.data()?.status !== 'PUBLISHED') {
+        if (!tplSnap.exists || (tplSnap.data()?.status !== 'PUBLISHED' && !isAdmin)) {
           throw new Error('TEMPLATE_UNAVAILABLE');
         }
         tplData = tplSnap.data()!;
+        const tplType = String(tplData.generationType || 'BOTH');
+        if (tplType !== 'BOTH' && tplType !== body.generationType) {
+          throw new Error('INCOMPATIBLE_GENERATION_TYPE');
+        }
       }
 
       const modelId = tplData?.modelId || body.requestedModelId || 'model_studio_fast';
@@ -275,8 +300,10 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
         providerModelId: model.providerModelId ? String(model.providerModelId) : undefined,
         aspectRatio: String(tplData?.aspectRatio || body.aspectRatio),
         resolution: String(tplData?.resolution || body.resolution),
+        templateId: body.templateId || null,
         templateName: String(tplData?.name || body.generationType),
         templateVersion: Number(tplData?.version || 0),
+        isTemplateGeneration: Boolean(tplData),
       };
     });
   } catch (err: unknown) {
@@ -300,6 +327,7 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
       inputImageBase64: body.inputImageBase64,
       inputImageMimeType: body.inputImageMimeType,
       inputImageStoragePath: body.inputImageStoragePath,
+      isTemplateGeneration: reservedMeta.isTemplateGeneration,
     });
 
     await db.runTransaction(async (tx) => {
@@ -322,6 +350,13 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
         resolvedModelId: output.resolvedModelId,
         completedAt: serverTimestamp(),
       });
+      if (reservedMeta.templateId) {
+        tx.set(
+          db.doc(`templates/${reservedMeta.templateId}`),
+          { usageCount: incrementField(1), updatedAt: serverTimestamp() },
+          { merge: true }
+        );
+      }
       tx.set(db.doc(`credit_transactions/${crypto.randomUUID()}`), {
         userId: uid,
         type: 'DEDUCT',

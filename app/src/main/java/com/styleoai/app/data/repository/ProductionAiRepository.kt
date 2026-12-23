@@ -7,8 +7,10 @@ import com.styleoai.app.data.remote.FirebaseBootstrap
 import com.styleoai.app.data.remote.GenerationRequestDto
 import com.styleoai.app.data.remote.StyleoApiClient
 import com.styleoai.app.model.GenerationType
+import com.styleoai.app.util.ImageUploadValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /**
  * Production AI repository calling the secure Cloud Run backend:
@@ -23,15 +25,12 @@ class ProductionAiRepository(
     override val requiresFirebaseSetup: Boolean
         get() = !FirebaseBootstrap.isConfigured(context) || !StyleoApiClient.isConfigured()
 
-    private val allowedMimeTypes = setOf("image/jpeg", "image/jpg", "image/png", "image/webp")
-    private val maxImageBytes = 10 * 1024 * 1024
-
     override suspend fun generate(request: AiGenerationRequest): Result<AiGenerationResponse> =
         withContext(Dispatchers.IO) {
             if (!FirebaseBootstrap.isConfigured(context)) {
                 return@withContext Result.failure(
                     IllegalStateException(
-                        "Firebase is not connected yet. Add app/google-services.json from your new Firebase project to enable live AI generation."
+                        "Firebase is not connected yet. Add app/google-services.json from your Firebase project to enable live AI generation."
                     )
                 )
             }
@@ -44,10 +43,18 @@ class ProductionAiRepository(
 
             var inputStoragePath: String? = null
             var encodedInput: Pair<String, String>? = null
-            if (request.generationType == GenerationType.IMAGE_TO_IMAGE && !request.inputImageUri.isNullOrBlank()) {
+            if (request.generationType == GenerationType.IMAGE_TO_IMAGE) {
+                val sourceUri = request.inputImageUri?.takeIf { it.isNotBlank() }
+                    ?: return@withContext Result.failure(
+                        IllegalArgumentException("Please upload your source photo for Image-to-Image generation.")
+                    )
+                val parsedUri = Uri.parse(sourceUri)
+                ImageUploadValidator.validateUri(context, parsedUri)
+                    .onFailure { return@withContext Result.failure(it) }
+
                 val uid = FirebaseBootstrap.authOrNull(context)?.currentUser?.uid
                 val uploaded = if (!uid.isNullOrBlank()) {
-                    FirebaseBootstrap.uploadUserImageToStorage(context, uid, Uri.parse(request.inputImageUri))
+                    FirebaseBootstrap.uploadUserImageToStorage(context, uid, parsedUri)
                         .getOrNull()
                 } else {
                     null
@@ -55,7 +62,7 @@ class ProductionAiRepository(
                 if (uploaded != null) {
                     inputStoragePath = uploaded
                 } else {
-                    encodedInput = readValidatedImageBase64(request.inputImageUri)
+                    encodedInput = readValidatedImageBase64(parsedUri)
                         .getOrElse { return@withContext Result.failure(it) }
                 }
             }
@@ -65,9 +72,9 @@ class ProductionAiRepository(
                     GenerationRequestDto(
                         idempotencyKey = request.jobId,
                         generationType = request.generationType.name,
-                        templateId = null,
-                        userPrompt = request.prompt,
-                        userInstruction = "",
+                        templateId = request.templateId,
+                        userPrompt = if (request.templateId.isNullOrBlank()) request.prompt else "",
+                        userInstruction = request.userInstruction,
                         requestedModelId = request.modelId,
                         aspectRatio = request.aspectRatio,
                         resolution = request.resolution,
@@ -86,8 +93,13 @@ class ProductionAiRepository(
                         )
                     )
                 } else {
+                    val rawError = response.errorBody()?.string().orEmpty()
+                    val parsedMsg = runCatching {
+                        JSONObject(rawError).optString("error").takeIf { it.isNotBlank() }
+                    }.getOrNull()
                     val serverError = body?.error
-                        ?: response.errorBody()?.string()?.take(240)
+                        ?: parsedMsg
+                        ?: rawError.take(240).takeIf { it.isNotBlank() }
                         ?: "HTTP ${response.code()}"
                     Result.failure(IllegalStateException("Generation failed: $serverError"))
                 }
@@ -96,20 +108,15 @@ class ProductionAiRepository(
             }
         }
 
-    private fun readValidatedImageBase64(rawUri: String): Result<Pair<String, String>> {
+    private fun readValidatedImageBase64(uri: Uri): Result<Pair<String, String>> {
         return try {
-            val uri = Uri.parse(rawUri)
-            val mimeType = context.contentResolver.getType(uri)?.lowercase() ?: "image/jpeg"
-            if (mimeType !in allowedMimeTypes) {
-                return Result.failure(IllegalArgumentException("Unsupported image format. Please select a JPEG, PNG, or WebP photo."))
-            }
+            val mimeType = context.contentResolver.getType(uri)
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: return Result.failure(IllegalArgumentException("Could not read selected photo."))
-            if (bytes.isEmpty() || bytes.size > maxImageBytes) {
-                return Result.failure(IllegalArgumentException("Selected photo exceeds the 10 MB upload limit."))
-            }
+            val normalizedMime = ImageUploadValidator.validateMetadata(mimeType, bytes.size.toLong())
+                .getOrElse { return Result.failure(it) }
             val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            Result.success(b64 to mimeType)
+            Result.success(b64 to normalizedMime)
         } catch (e: Exception) {
             Result.failure(IllegalArgumentException(e.message ?: "Failed to read input photo."))
         }

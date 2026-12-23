@@ -139,8 +139,22 @@ const templateSchema = z.object({
   aspectRatio: z.string().min(3).max(10),
   resolution: z.string().min(2).max(10),
   trending: z.boolean().default(false),
-  status: z.enum(['DRAFT', 'PUBLISHED', 'ARCHIVED', 'HIDDEN']).default('DRAFT'),
+  status: z.enum(['DRAFT', 'PUBLISHED', 'UNPUBLISHED', 'ARCHIVED', 'HIDDEN']).default('DRAFT'),
   sortOrder: z.number().int().min(0).max(10000).default(100),
+});
+
+adminRouter.get('/templates', async (_req: AuthedRequest, res: Response) => {
+  const snap = await db.collection('templates').orderBy('sortOrder', 'asc').limit(300).get();
+  return res.json({ templates: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+});
+
+adminRouter.get('/templates/:id/versions', async (req: AuthedRequest, res: Response) => {
+  const id = String(req.params.id);
+  const snap = await db.collection('template_versions').where('templateId', '==', id).get();
+  const versions = snap.docs
+    .map((d) => ({ id: d.id, ...d.data() }))
+    .sort((a: Record<string, unknown>, b: Record<string, unknown>) => Number(b.version || 0) - Number(a.version || 0));
+  return res.json({ versions });
 });
 
 adminRouter.post('/templates', async (req: AuthedRequest, res: Response) => {

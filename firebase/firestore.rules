@@ -64,7 +64,7 @@ service cloud.firestore {
         && request.resource.data.creditCost is int
         && request.resource.data.creditCost >= 1
         && request.resource.data.creditCost <= 500
-        && request.resource.data.status in ['DRAFT', 'PUBLISHED', 'ARCHIVED', 'HIDDEN'];
+        && request.resource.data.status in ['DRAFT', 'PUBLISHED', 'UNPUBLISHED', 'ARCHIVED', 'HIDDEN'];
       allow delete: if isAdmin();
     }
 
@@ -161,6 +161,10 @@ service cloud.firestore {
     }
 
     match /idempotency_keys/{key} {
+      allow read, write: if false;
+    }
+
+    match /system_bootstrap/{docId} {
       allow read, write: if false;
     }
   }

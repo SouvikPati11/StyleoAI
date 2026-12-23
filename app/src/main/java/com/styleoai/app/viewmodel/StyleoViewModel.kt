@@ -212,7 +212,13 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
             repository.initialize()
             val fbUser = FirebaseBootstrap.authOrNull(getApplication())?.currentUser
             if (fbUser != null) {
-                repository.syncAuthenticatedFirebaseSession()
+                repository.syncAuthenticatedFirebaseSession().onSuccess { profile ->
+                    if (profile.role == UserRole.ADMIN) {
+                        repository.syncAllTemplatesForAdmin()
+                    } else {
+                        repository.syncPublishedTemplatesFromBackend()
+                    }
+                }
                 FirebaseBootstrap.fetchAndSyncFcmToken(getApplication())
             }
             _isBootstrapping.value = false
@@ -235,10 +241,17 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
                 when (val result = GoogleAuthManager.signInWithGoogle(context)) {
                     is GoogleSignInResult.Success -> {
                         repository.syncAuthenticatedFirebaseSession().fold(
-                            onSuccess = {
+                            onSuccess = { profile ->
                                 _trialPopupDismissedThisSession.value = false
                                 _authState.value = AuthFlowState()
-                                launch { FirebaseBootstrap.fetchAndSyncFcmToken(getApplication()) }
+                                launch {
+                                    if (profile.role == UserRole.ADMIN) {
+                                        repository.syncAllTemplatesForAdmin()
+                                    } else {
+                                        repository.syncPublishedTemplatesFromBackend()
+                                    }
+                                    FirebaseBootstrap.fetchAndSyncFcmToken(getApplication())
+                                }
                             },
                             onFailure = { e ->
                                 _authState.update {
@@ -356,13 +369,27 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // ---- Generator & Jobs ----
+    fun refreshTemplates() {
+        viewModelScope.launch {
+            if (currentUser.value?.role == UserRole.ADMIN) {
+                repository.syncAllTemplatesForAdmin()
+            } else {
+                repository.syncPublishedTemplatesFromBackend()
+            }
+        }
+    }
+
     fun openGeneratorWithTemplate(template: StyleTemplate) {
-        val mode = if (template.generationType == GenerationType.IMAGE_TO_IMAGE) GenerationType.IMAGE_TO_IMAGE else GenerationType.TEXT_TO_IMAGE
+        val mode = when (template.generationType) {
+            GenerationType.IMAGE_TO_IMAGE, GenerationType.BOTH -> GenerationType.IMAGE_TO_IMAGE
+            GenerationType.TEXT_TO_IMAGE -> GenerationType.TEXT_TO_IMAGE
+        }
         _generatorDraft.value = GeneratorDraft(
             mode = mode,
             selectedTemplateId = template.id,
             prompt = "",
             userInstruction = "",
+            inputImageUri = null,
             aspectRatio = template.aspectRatio,
             resolution = template.resolution,
             selectedModelId = template.modelId

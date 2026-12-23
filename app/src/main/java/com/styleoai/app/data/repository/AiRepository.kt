@@ -6,6 +6,8 @@ import kotlinx.coroutines.delay
 data class AiGenerationRequest(
     val jobId: String,
     val generationType: GenerationType,
+    val templateId: String? = null,
+    val userInstruction: String = "",
     val prompt: String,
     val negativePrompt: String,
     val modelId: String,

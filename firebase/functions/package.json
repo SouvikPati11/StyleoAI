@@ -1,0 +1,23 @@
+{
+  "name": "styleoai-functions",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Firebase Cloud Functions (v2) for StyleoAI secure one-time initial admin provisioning",
+  "main": "lib/index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/provisionAdminLogic.test.ts"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.2",
+    "firebase-functions": "^6.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}

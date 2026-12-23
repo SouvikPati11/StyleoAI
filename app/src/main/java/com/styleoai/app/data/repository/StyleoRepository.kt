@@ -4,8 +4,10 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.styleoai.app.BuildConfig
 import com.styleoai.app.data.local.*
+import com.styleoai.app.data.remote.AdminTemplateSaveDto
 import com.styleoai.app.data.remote.FirebaseBootstrap
 import com.styleoai.app.data.remote.StyleoApiClient
+import com.styleoai.app.data.remote.TemplateDto
 import com.styleoai.app.model.*
 import kotlinx.coroutines.flow.*
 import java.io.File
@@ -39,7 +41,14 @@ class StyleoRepository(
         val fbUser = FirebaseBootstrap.authOrNull(context)?.currentUser
             ?: return Result.failure(IllegalStateException("Google Sign-In session missing."))
         val api = StyleoApiClient.create(context)
-        val serverAdmin = FirebaseBootstrap.isCurrentUserAdmin(context)
+        val cachedAdmin = FirebaseBootstrap.isCurrentUserAdmin(context, forceRefresh = false)
+        // Server-side callable decides eligibility strictly from verified Firebase Auth identity.
+        // Never checks email or grants admin on the client.
+        val serverAdmin = if (cachedAdmin) {
+            true
+        } else {
+            FirebaseBootstrap.requestInitialAdminProvisionAndRefresh(context)
+        }
 
         val remoteUser = if (api != null) {
             runCatching { api.bootstrapSession() }.getOrNull()?.body()?.user
@@ -428,9 +437,21 @@ class StyleoRepository(
         if (settings?.maintenanceMode == true) {
             return Result.failure(IllegalStateException("Studio is temporarily under maintenance."))
         }
+        val user = dao.getUser(uid)
         val template = if (!templateId.isNullOrBlank()) dao.getTemplate(templateId) else null
         if (templateId != null && template == null) {
             return Result.failure(IllegalStateException("Template no longer exists."))
+        }
+        if (template != null && template.status != TemplateStatus.PUBLISHED.name && user?.role != UserRole.ADMIN.name) {
+            return Result.failure(IllegalStateException("This template is currently unpublished."))
+        }
+        if (template != null &&
+            template.generationType != GenerationType.BOTH.name &&
+            template.generationType != generationType.name
+        ) {
+            return Result.failure(
+                IllegalArgumentException("This template only supports ${template.generationType.replace('_', '-').lowercase()} generation.")
+            )
         }
 
         // Authoritative backend calculation: NEVER trust client creditCost or template prompt/model!
@@ -453,16 +474,18 @@ class StyleoRepository(
         val resMultiplier = OutputResolution.entries.firstOrNull { it.code == resolution }?.multiplier ?: 1
         val authoritativeCost = if (template != null) template.creditCost else (model.creditCost * resMultiplier).coerceAtLeast(1)
         val effectivePrompt = if (template != null) {
-            if (userInstruction.isNotBlank()) "${template.prompt}. User refinement: $userInstruction"
-            else template.prompt
+            val basePrompt = template.prompt.ifBlank { "Apply the ${template.name} visual style" }
+            if (userInstruction.isNotBlank()) "$basePrompt. User refinement: ${userInstruction.trim()}"
+            else basePrompt
         } else {
             userPrompt.trim()
         }
         if (effectivePrompt.isBlank()) {
             return Result.failure(IllegalArgumentException("Please enter a prompt or pick a template."))
         }
-        if (generationType == GenerationType.IMAGE_TO_IMAGE && inputImageUri.isNullOrBlank() && template?.referenceImageUri == null) {
-            return Result.failure(IllegalArgumentException("Please upload a source photograph for Image-to-Image generation."))
+        // Always require the user's own source photograph for IMAGE_TO_IMAGE — never substitute template preview/reference!
+        if (generationType == GenerationType.IMAGE_TO_IMAGE && inputImageUri.isNullOrBlank()) {
+            return Result.failure(IllegalArgumentException("Please upload your source photograph for Image-to-Image generation."))
         }
 
         val jobId = newId("job")
@@ -548,6 +571,8 @@ class StyleoRepository(
             AiGenerationRequest(
                 jobId = job.id,
                 generationType = GenerationType.entries.firstOrNull { it.name == job.generationType } ?: GenerationType.TEXT_TO_IMAGE,
+                templateId = job.templateId,
+                userInstruction = job.userInstruction,
                 prompt = job.prompt,
                 negativePrompt = template?.negativePrompt.orEmpty(),
                 modelId = job.modelId,
@@ -736,6 +761,14 @@ class StyleoRepository(
             createdAt = prev?.createdAt ?: now,
             updatedAt = now
         )
+        if (StyleoApiClient.isConfigured()) {
+            val api = StyleoApiClient.create(context)
+                ?: return Result.failure(IllegalStateException("Backend API client unavailable."))
+            val resp = api.adminSaveTemplate(entity.toAdminSaveDto())
+            if (!resp.isSuccessful) {
+                return Result.failure(IllegalStateException("Backend rejected template save (HTTP ${resp.code()})."))
+            }
+        }
         db.withTransaction {
             dao.upsertTemplate(entity)
             dao.insertTemplateVersion(
@@ -769,32 +802,138 @@ class StyleoRepository(
         return Result.success(entity.toDomain())
     }
 
+    suspend fun syncPublishedTemplatesFromBackend(): Result<Int> {
+        val api = StyleoApiClient.create(context) ?: return Result.success(0)
+        return runCatching {
+            val resp = api.getPublishedTemplates()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Failed to sync templates (HTTP ${resp.code()}).")
+            }
+            val remote = resp.body()?.templates.orEmpty()
+            val now = System.currentTimeMillis()
+            val remoteIds = remote.map { it.id }.toSet()
+            db.withTransaction {
+                remote.forEach { dto ->
+                    val existing = dao.getTemplate(dto.id)
+                    dao.upsertTemplate(dto.toEntity(existing = existing, now = now, forceStatus = TemplateStatus.PUBLISHED.name))
+                }
+                // Hide locally cached published templates that were unpublished/removed remotely
+                dao.observePublishedTemplates().first().forEach { local ->
+                    if (local.id !in remoteIds) {
+                        dao.upsertTemplate(local.copy(status = TemplateStatus.UNPUBLISHED.name, updatedAt = now))
+                    }
+                }
+            }
+            remote.size
+        }
+    }
+
+    suspend fun syncAllTemplatesForAdmin(): Result<Int> {
+        val api = StyleoApiClient.create(context) ?: return Result.success(0)
+        return runCatching {
+            val resp = api.adminGetAllTemplates()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Admin template sync failed (HTTP ${resp.code()}).")
+            }
+            val remote = resp.body()?.templates.orEmpty()
+            val now = System.currentTimeMillis()
+            db.withTransaction {
+                remote.forEach { dto ->
+                    val existing = dao.getTemplate(dto.id)
+                    dao.upsertTemplate(dto.toEntity(existing = existing, now = now))
+                }
+            }
+            remote.size
+        }
+    }
+
+    private fun TemplateEntity.toAdminSaveDto() = AdminTemplateSaveDto(
+        id = id,
+        name = name,
+        description = description,
+        category = category,
+        previewImageUri = previewImageUri,
+        referenceImageUri = referenceImageUri,
+        generationType = generationType,
+        prompt = prompt,
+        negativePrompt = negativePrompt,
+        modelId = modelId,
+        creditCost = creditCost,
+        aspectRatio = aspectRatio,
+        resolution = resolution,
+        trending = trending,
+        status = status,
+        sortOrder = sortOrder
+    )
+
+    private fun TemplateDto.toEntity(
+        existing: TemplateEntity?,
+        now: Long,
+        forceStatus: String? = null
+    ) = TemplateEntity(
+        id = id,
+        name = name,
+        description = description,
+        category = category,
+        previewImageUri = previewImageUri,
+        referenceImageUri = referenceImageUri,
+        generationType = generationType,
+        prompt = prompt.ifBlank { existing?.prompt.orEmpty() },
+        negativePrompt = negativePrompt.ifBlank { existing?.negativePrompt.orEmpty() },
+        modelId = modelId,
+        creditCost = creditCost.coerceAtLeast(1),
+        aspectRatio = aspectRatio,
+        resolution = resolution,
+        trending = trending,
+        status = forceStatus ?: status,
+        sortOrder = sortOrder,
+        version = version,
+        usageCount = usageCount,
+        createdAt = existing?.createdAt ?: now,
+        updatedAt = now
+    )
+
     suspend fun adminSetTemplateStatus(adminUid: String, templateId: String, status: TemplateStatus) {
         val prev = dao.getTemplate(templateId) ?: return
-        val now = System.currentTimeMillis()
-        dao.upsertTemplate(prev.copy(status = status.name, updatedAt = now))
+        val updated = prev.copy(status = status.name, updatedAt = System.currentTimeMillis())
+        if (StyleoApiClient.isConfigured()) {
+            val api = StyleoApiClient.create(context) ?: return
+            val resp = runCatching { api.adminSaveTemplate(updated.toAdminSaveDto()) }.getOrNull()
+            if (resp?.isSuccessful != true) return
+        }
+        dao.upsertTemplate(updated)
         dao.insertAuditLog(
             AdminAuditLogEntity(
                 newId("log"), adminUid, "TEMPLATE_STATUS", "templates", templateId,
-                prev.status, status.name, now
+                prev.status, status.name, updated.updatedAt
             )
         )
     }
 
     suspend fun adminToggleTemplateTrending(adminUid: String, templateId: String) {
         val prev = dao.getTemplate(templateId) ?: return
-        val now = System.currentTimeMillis()
-        dao.upsertTemplate(prev.copy(trending = !prev.trending, updatedAt = now))
+        val updated = prev.copy(trending = !prev.trending, updatedAt = System.currentTimeMillis())
+        if (StyleoApiClient.isConfigured()) {
+            val api = StyleoApiClient.create(context) ?: return
+            val resp = runCatching { api.adminSaveTemplate(updated.toAdminSaveDto()) }.getOrNull()
+            if (resp?.isSuccessful != true) return
+        }
+        dao.upsertTemplate(updated)
         dao.insertAuditLog(
             AdminAuditLogEntity(
                 newId("log"), adminUid, "TEMPLATE_TRENDING", "templates", templateId,
-                prev.trending.toString(), (!prev.trending).toString(), now
+                prev.trending.toString(), updated.trending.toString(), updated.updatedAt
             )
         )
     }
 
     suspend fun adminDeleteTemplate(adminUid: String, templateId: String) {
         val prev = dao.getTemplate(templateId) ?: return
+        if (StyleoApiClient.isConfigured()) {
+            val api = StyleoApiClient.create(context) ?: return
+            val resp = runCatching { api.adminDeleteTemplate(templateId) }.getOrNull()
+            if (resp?.isSuccessful != true) return
+        }
         dao.deleteTemplate(templateId)
         dao.insertAuditLog(
             AdminAuditLogEntity(

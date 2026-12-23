@@ -425,8 +425,14 @@ fun CreateScreen(
             }
         }
 
-        FirebaseNoticeBanner(
-            text = "Preview mode: Firebase AI Logic is required for live Gemini generation. Outputs are clearly labeled previews."
-        )
+        if (com.styleoai.app.BuildConfig.ENABLE_SANDBOX_MODE || !com.styleoai.app.data.remote.StyleoApiClient.isConfigured()) {
+            FirebaseNoticeBanner(
+                text = if (com.styleoai.app.BuildConfig.ENABLE_SANDBOX_MODE) {
+                    "Preview mode: outputs are clearly labeled previews until live generation is enabled."
+                } else {
+                    "Backend URL not configured yet. Deploy the StyleoAI backend and set STYLEO_API_BASE_URL for live Gemini image generation."
+                }
+            )
+        }
     }
 }

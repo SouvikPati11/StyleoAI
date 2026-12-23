@@ -60,6 +60,7 @@ fun AdminTemplatesScreen(
         when (filter) {
             "Published" -> templates.filter { it.status == TemplateStatus.PUBLISHED }
             "Draft" -> templates.filter { it.status == TemplateStatus.DRAFT }
+            "Unpublished" -> templates.filter { it.status == TemplateStatus.UNPUBLISHED }
             "Trending" -> templates.filter { it.trending }
             else -> templates
         }
@@ -109,7 +110,7 @@ fun AdminTemplatesScreen(
         Spacer(Modifier.height(12.dp))
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(listOf("All", "Published", "Draft", "Trending")) { tab ->
+            items(listOf("All", "Published", "Draft", "Unpublished", "Trending")) { tab ->
                 val selected = filter == tab
                 FilterChip(
                     selected = selected,
@@ -397,9 +398,11 @@ private fun TemplateEditorDialog(
                         FilterChip(selected = modelId == m.id, onClick = { modelId = m.id }, label = { Text(m.displayName) }, modifier = Modifier.heightIn(min = 48.dp))
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    FilterChip(selected = trending, onClick = { trending = !trending }, label = { Text("Trending") }, modifier = Modifier.heightIn(min = 48.dp))
-                    listOf(TemplateStatus.DRAFT, TemplateStatus.PUBLISHED).forEach { st ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    item {
+                        FilterChip(selected = trending, onClick = { trending = !trending }, label = { Text("Trending") }, modifier = Modifier.heightIn(min = 48.dp))
+                    }
+                    items(listOf(TemplateStatus.DRAFT, TemplateStatus.PUBLISHED, TemplateStatus.UNPUBLISHED)) { st ->
                         FilterChip(selected = status == st, onClick = { status = st }, label = { Text(st.label) }, modifier = Modifier.heightIn(min = 48.dp))
                     }
                 }
@@ -408,7 +411,11 @@ private fun TemplateEditorDialog(
                         Text("Cancel", color = c.textSecondary)
                     }
                     GradientButton(
-                        text = if (status == TemplateStatus.PUBLISHED) "Save & Publish" else "Save Draft",
+                        text = when (status) {
+                            TemplateStatus.PUBLISHED -> "Save & Publish"
+                            TemplateStatus.UNPUBLISHED -> "Save Unpublished"
+                            TemplateStatus.DRAFT -> "Save Draft"
+                        },
                         onClick = {
                             onSave(
                                 name, description, category, previewUri, refUri, genType, prompt, negPrompt,

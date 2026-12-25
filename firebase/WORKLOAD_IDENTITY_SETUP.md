@@ -70,3 +70,13 @@ In **GitHub → Your Repo → Settings → Secrets and variables → Actions →
 3. Tap **Run workflow**.
 4. Enter `styleoai-dev` in **confirm_project**, keep **deploy_target** as `both`, and tap **Run workflow**.
 5. Wait for the green checkmark and open the run summary to confirm `provisionInitialAdmin` is `ACTIVE` in `asia-south1`.
+
+## 6. Troubleshooting `"Failed to authenticate, have you run firebase login?"`
+`firebase-tools` catches any error during Application Default Credentials (ADC) token exchange and replaces it with `"Failed to authenticate, have you run firebase login?"`. Because `google-github-actions/auth@v2` only writes the `external_account` credential file without exchanging the token itself, the auth step can appear green even when token exchange fails.
+
+The workflow now includes a secret-free **Verify Firebase ADC authentication** step before `firebase deploy` that prints the underlying sanitized error (without ever printing tokens):
+- **`Permission 'iam.serviceAccounts.getAccessToken' denied`**: Ensure the Workload Identity pool `principalSet://...` has `roles/iam.workloadIdentityUser` on `github-firebase-deployer@styleoai-dev.iam.gserviceaccount.com` (and that `<GITHUB_OWNER>/<REPO_NAME>` matches exact case).
+- **`rejected by the attribute condition`**: Verify the provider's attribute condition matches your GitHub repository (`assertion.repository == "<GITHUB_OWNER>/<REPO_NAME>"`).
+- **API disabled / 403**: Confirm `sts.googleapis.com` and `iamcredentials.googleapis.com` are enabled in `styleoai-dev`.
+- **Provider / secret mismatch**: Verify `GCP_WORKLOAD_IDENTITY_PROVIDER` uses the numeric `<PROJECT_NUMBER>`, not `styleoai-dev`.
+

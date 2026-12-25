@@ -104,20 +104,127 @@ jobs:
           npm run build
 
       - name: Authenticate to Google Cloud (keyless Workload Identity Federation)
+        id: auth
         uses: google-github-actions/auth@v2
         with:
           project_id: styleoai-dev
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+          export_environment_variables: true
+          cleanup_credentials: true
+
+      - name: Install Firebase CLI (v15)
+        run: npm install -g firebase-tools@15 --no-audit --no-fund
+
+      - name: Verify Firebase ADC authentication (secret-free pre-flight)
+        id: verify_auth
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+          GOOGLE_CLOUD_PROJECT: styleoai-dev
+          GCP_PROJECT: styleoai-dev
+          FIREBASE_PROJECT_ID: styleoai-dev
+        run: |
+          if [ -n "${FIREBASE_TOKEN:-}" ]; then
+            echo "::warning::FIREBASE_TOKEN was present in environment and is being unset so keyless WIF ADC is used."
+          fi
+          unset FIREBASE_TOKEN
+
+          node <<'EOF'
+          const fs = require("fs");
+          const path = require("path");
+          const cp = require("child_process");
+
+          function redact(val) {
+            return String(val ?? "")
+              .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+              .replace(/ya29\.[A-Za-z0-9._-]+/g, "[REDACTED_ACCESS_TOKEN]")
+              .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+\.[A-Za-z0-9._-]*/g, "[REDACTED_JWT]")
+              .replace(/1\/\/[A-Za-z0-9._-]+/g, "[REDACTED_REFRESH_TOKEN]");
+          }
+
+          (async () => {
+            const credsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || "";
+            if (!credsPath) {
+              console.error("::error::GOOGLE_APPLICATION_CREDENTIALS is empty after google-github-actions/auth@v2.");
+              process.exit(1);
+            }
+            if (!fs.existsSync(credsPath)) {
+              console.error("::error::ADC credentials file does not exist at GOOGLE_APPLICATION_CREDENTIALS path.");
+              process.exit(1);
+            }
+            const raw = fs.readFileSync(credsPath, "utf8");
+            if (!raw.trim()) {
+              console.error("::error::ADC credentials file is empty.");
+              process.exit(1);
+            }
+
+            const creds = JSON.parse(raw);
+            const credType = creds.type || "unknown";
+            console.log(`ADC credential type: ${credType}`);
+            console.log(`Has service_account_impersonation_url: ${Boolean(creds.service_account_impersonation_url)}`);
+            console.log(`Has credential_source: ${Boolean(creds.credential_source)}`);
+            if (credType !== "external_account") {
+              console.error(`::error::Expected external_account credential type from WIF, got '${credType}'.`);
+              process.exit(1);
+            }
+
+            const globalRoot = cp.execSync("npm root -g", { encoding: "utf8" }).trim();
+            const galPath = path.join(globalRoot, "firebase-tools", "node_modules", "google-auth-library");
+            const { GoogleAuth } = require(galPath);
+
+            const auth = new GoogleAuth({
+              scopes: ["https://www.googleapis.com/auth/cloud-platform"],
+              projectId: "styleoai-dev",
+            });
+
+            const token = await auth.getAccessToken();
+            if (!token) {
+              console.error("::error::GoogleAuth.getAccessToken() returned an empty token.");
+              process.exit(1);
+            }
+            console.log("ADC access token exchange succeeded (token value redacted).");
+
+            try {
+              const info = await Promise.race([
+                auth.getCredentials(),
+                new Promise((_, reject) =>
+                  setTimeout(() => reject(new Error("getCredentials timed out after 15s")), 15000)
+                ),
+              ]);
+              console.log(`ADC client_email resolved: ${Boolean(info && info.client_email)}`);
+            } catch (credErr) {
+              console.log(`::warning::getCredentials check failed (non-fatal if token succeeded): ${redact(credErr && credErr.message)}`);
+            }
+          })().catch((err) => {
+            const status = err?.status || err?.response?.status || "unknown";
+            const data = err?.response?.data;
+            const detail =
+              (typeof data === "object" && data !== null
+                ? data.error_description || (typeof data.error === "string" ? data.error : data.error?.message)
+                : "") || "";
+            console.error(`::error::Firebase ADC pre-flight failed (name=${redact(err?.name)}, code=${redact(err?.code)}, status=${redact(status)}): ${redact(err?.message)}`);
+            if (detail) {
+              console.error(`::error::Google Auth detail: ${redact(detail)}`);
+            }
+            console.error("Note: firebase-tools hides this underlying error behind 'Failed to authenticate, have you run firebase login?'. Check WIF provider secret, repository attribute condition, roles/iam.workloadIdentityUser on github-firebase-deployer, and that sts.googleapis.com + iamcredentials.googleapis.com are enabled.");
+            process.exit(1);
+          });
+          EOF
 
       - name: Deploy scoped Firebase components to styleoai-dev
         id: deploy_firebase
         working-directory: firebase
         env:
           ONLY_TARGET: ${{ steps.guard.outputs.only_target }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+          GOOGLE_CLOUD_PROJECT: styleoai-dev
+          GCP_PROJECT: styleoai-dev
+          FIREBASE_PROJECT_ID: styleoai-dev
         run: |
+          unset FIREBASE_TOKEN
           echo "Deploying --only $ONLY_TARGET to project styleoai-dev..."
-          npx --yes firebase-tools@15 deploy \
+          firebase deploy \
             --project styleoai-dev \
             --only "$ONLY_TARGET" \
             --non-interactive
@@ -126,8 +233,14 @@ jobs:
         id: verify_fn
         if: steps.guard.outputs.deploy_fn == 'true'
         working-directory: firebase
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+          GOOGLE_CLOUD_PROJECT: styleoai-dev
+          GCP_PROJECT: styleoai-dev
+          FIREBASE_PROJECT_ID: styleoai-dev
         run: |
-          FN_LIST=$(npx --yes firebase-tools@15 functions:list --project styleoai-dev --json)
+          unset FIREBASE_TOKEN
+          FN_LIST=$(firebase functions:list --project styleoai-dev --json)
           echo "$FN_LIST" | python3 -c '
           import json, sys
           data = json.load(sys.stdin)
@@ -148,13 +261,15 @@ jobs:
         if: always()
         env:
           ONLY_TARGET: ${{ steps.guard.outputs.only_target }}
+          VERIFY_AUTH_STATUS: ${{ steps.verify_auth.outcome }}
           DEPLOY_STATUS: ${{ steps.deploy_firebase.outcome }}
           VERIFY_STATUS: ${{ steps.verify_fn.outcome }}
         run: |
           {
             echo "### Firebase Deployment Summary (\`styleoai-dev\`)"
             echo "- **Scope**: \`$ONLY_TARGET\`"
-            echo "- **Auth Method**: Keyless Workload Identity Federation (OIDC)"
+            echo "- **Auth Method**: Keyless Workload Identity Federation (OIDC / ADC external_account)"
+            echo "- **ADC Pre-Flight Auth**: \`${VERIFY_AUTH_STATUS:-skipped}\`"
             echo "- **Deploy Outcome**: \`${DEPLOY_STATUS:-skipped}\`"
             echo "- **Function Verification**: \`${VERIFY_STATUS:-skipped}\`"
             echo ""

@@ -133,4 +133,40 @@ class ExampleRobolectricTest {
         assertTrue(unknownError is com.styleoai.app.data.remote.GoogleSignInResult.Error)
         assertEquals("99999", (unknownError as com.styleoai.app.data.remote.GoogleSignInResult.Error).diagnosticCode)
     }
+
+    @Test
+    fun `initial admin provisioning uses asia_south1 callable and fails closed`() = runBlocking {
+        assertEquals("asia-south1", com.styleoai.app.data.remote.FirebaseBootstrap.ADMIN_FUNCTIONS_REGION)
+        assertEquals("provisionInitialAdmin", com.styleoai.app.data.remote.FirebaseBootstrap.PROVISION_INITIAL_ADMIN_FUNCTION)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val result = com.styleoai.app.data.remote.FirebaseBootstrap.requestInitialAdminProvisionDetailed(context)
+        assertTrue(
+            "Expected fail-closed non-Granted result without signed-in Firebase user",
+            result !is com.styleoai.app.data.remote.AdminProvisionResult.Granted
+        )
+
+        assertEquals(
+            com.styleoai.app.data.remote.AdminProvisionResult.NotAuthorized,
+            com.styleoai.app.data.remote.FirebaseBootstrap.mapProvisionException(
+                com.google.firebase.functions.FirebaseFunctionsException.Code.PERMISSION_DENIED
+            )
+        )
+        assertEquals(
+            com.styleoai.app.data.remote.AdminProvisionResult.AlreadyClaimedByOther,
+            com.styleoai.app.data.remote.FirebaseBootstrap.mapProvisionException(
+                com.google.firebase.functions.FirebaseFunctionsException.Code.FAILED_PRECONDITION
+            )
+        )
+        assertTrue(
+            com.styleoai.app.data.remote.FirebaseBootstrap.mapProvisionException(
+                com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
+            ) is com.styleoai.app.data.remote.AdminProvisionResult.Unavailable
+        )
+        assertTrue(
+            com.styleoai.app.data.remote.FirebaseBootstrap.mapProvisionException(
+                com.google.firebase.functions.FirebaseFunctionsException.Code.UNAUTHENTICATED
+            ) is com.styleoai.app.data.remote.AdminProvisionResult.Error
+        )
+    }
 }

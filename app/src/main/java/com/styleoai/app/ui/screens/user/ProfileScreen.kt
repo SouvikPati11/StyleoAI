@@ -44,7 +44,9 @@ fun ProfileScreen(
     onOpenSubscription: () -> Unit,
     onUpdateProfile: (displayName: String, notificationsEnabled: Boolean) -> Unit,
     onLogout: () -> Unit,
-    onDeleteAccount: () -> Unit
+    onDeleteAccount: () -> Unit,
+    isCheckingAdminAccess: Boolean = false,
+    onCheckAdminAccess: (() -> Unit)? = null
 ) {
     val c = StyleoTheme.colors
     var editingName by remember { mutableStateOf(false) }
@@ -187,6 +189,21 @@ fun ProfileScreen(
                 subtitle = "Manage plan, trial & payment history",
                 onClick = onOpenSubscription
             )
+            if (onCheckAdminAccess != null && user.role != com.styleoai.app.model.UserRole.ADMIN) {
+                HorizontalDivider(color = c.border)
+                SettingsRow(
+                    icon = Icons.Outlined.AdminPanelSettings,
+                    title = "Verify Admin Access",
+                    subtitle = if (isCheckingAdminAccess) {
+                        "Checking server-side provisioning…"
+                    } else {
+                        "Trigger initial admin check via Firebase"
+                    },
+                    trailingText = if (isCheckingAdminAccess) "Checking" else "Check",
+                    onClick = { if (!isCheckingAdminAccess) onCheckAdminAccess() },
+                    testTag = "verify_admin_access_row"
+                )
+            }
         }
 
         // Legal & Support

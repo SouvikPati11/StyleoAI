@@ -162,6 +162,7 @@ private fun UserShell(viewModel: StyleoViewModel) {
     val activeJob by viewModel.activeJob.collectAsStateWithLifecycle()
     val showTrialPopup by viewModel.shouldShowFreeTrialPopup.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+    val isCheckingAdminAccess by viewModel.isCheckingAdminAccess.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var overlay by remember { mutableStateOf(UserOverlay.NONE) }
@@ -351,7 +352,9 @@ private fun UserShell(viewModel: StyleoViewModel) {
                                     onOpenSubscription = { overlay = UserOverlay.SUBSCRIPTION },
                                     onUpdateProfile = viewModel::updateProfile,
                                     onLogout = viewModel::logout,
-                                    onDeleteAccount = viewModel::deleteCurrentAccount
+                                    onDeleteAccount = viewModel::deleteCurrentAccount,
+                                    isCheckingAdminAccess = isCheckingAdminAccess,
+                                    onCheckAdminAccess = viewModel::verifyAdminAccess
                                 )
                             }
                         }

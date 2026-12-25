@@ -233,7 +233,8 @@ jobs:
             app/build/test-results/testDebugUnitTest/
           if-no-files-found: ignore
 
-      - name: Build Signed Release AAB (only when release signing secrets exist)
+      - name: Build & Verify Signed Release APK and AAB (only when release signing secrets exist)
+        id: release_build
         env:
           KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -243,11 +244,57 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > my-upload-key.jks
             export KEYSTORE_PATH="$(pwd)/my-upload-key.jks"
-            ./gradlew :app:bundleRelease
+            ./gradlew :app:processReleaseGoogleServices
+            RELEASE_XML="app/build/generated/res/processReleaseGoogleServices/values/values.xml"
+            test -f "$RELEASE_XML"
+            if ! grep -q 'name="default_web_client_id"' "$RELEASE_XML"; then
+              echo "::error::default_web_client_id was not generated for release build. Verify GOOGLE_SERVICES_JSON contains a client_type=3 Web OAuth client for com.styleoai.app."
+              rm -f my-upload-key.jks
+              exit 1
+            fi
+            echo "Verified release default_web_client_id resource was generated (value redacted)."
+
+            ./gradlew :app:assembleRelease :app:bundleRelease
+
+            RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+            test -f "$RELEASE_APK"
+            SIZE_BYTES=$(stat -c '%s' "$RELEASE_APK")
+            SIZE_HUMAN=$(du -h "$RELEASE_APK" | cut -f1)
+            AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1)
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+            PKG=""
+            if [ -n "$AAPT2" ]; then
+              PKG=$("$AAPT2" dump badging "$RELEASE_APK" | awk -F"'" '/package: name=/{print $2}')
+              echo "Verified release package ID: $PKG"
+              test "$PKG" = "com.styleoai.app"
+            fi
+            REL_SHA1=""
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --verbose "$RELEASE_APK" | head -n 6
+              REL_SHA1=$("$APKSIGNER" verify --print-certs "$RELEASE_APK" | awk -F': ' '/certificate SHA-1 digest:/{print toupper($NF); exit}')
+              echo "Release APK signing cert SHA-1 (public fingerprint): ${REL_SHA1:-unavailable}"
+              echo "Ensure this release SHA-1 is registered for com.styleoai.app in Firebase Console (styleoai-dev) so Google Sign-In works on release builds."
+            fi
+            echo "release_apk_verified=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Signed Release APK Verified"
+              echo "- **Path**: \`$RELEASE_APK\`"
+              echo "- **Package**: \`${PKG:-com.styleoai.app}\`"
+              echo "- **Size**: \`$SIZE_BYTES\` bytes (\`$SIZE_HUMAN\`)"
+              echo "- **Signing SHA-1 (public)**: \`${REL_SHA1:-unavailable}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
             rm -f my-upload-key.jks
           else
-            echo "Release signing secrets not configured; skipping release AAB build."
+            echo "Release signing secrets (UPLOAD_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) not configured; skipping signed release APK and AAB build."
           fi
+
+      - name: Upload Release APK Artifact
+        if: ${{ steps.release_build.outputs.release_apk_verified == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: StyleoAI-Release-APK
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
 
       - name: Upload Release AAB Artifact
         if: ${{ hashFiles('app/build/outputs/bundle/release/*.aab') != '' }}

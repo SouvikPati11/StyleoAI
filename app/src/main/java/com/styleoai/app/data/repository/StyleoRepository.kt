@@ -120,6 +120,19 @@ class StyleoRepository(
         return Result.success(profile.toDomain())
     }
 
+    /**
+     * Manually re-runs the server-side `provisionInitialAdmin` callable (`asia-south1`)
+     * for the currently authenticated Firebase user and re-syncs local profile state only
+     * when the refreshed server-issued ID token contains `claims["admin"] == true`.
+     */
+    suspend fun triggerInitialAdminProvisionAndSync(): com.styleoai.app.data.remote.AdminProvisionResult {
+        val result = FirebaseBootstrap.requestInitialAdminProvisionDetailed(context)
+        if (result is com.styleoai.app.data.remote.AdminProvisionResult.Granted) {
+            syncAuthenticatedFirebaseSession()
+        }
+        return result
+    }
+
     suspend fun logout() {
         FirebaseBootstrap.signOut(context)
         sessionStore.setActiveUid(null)

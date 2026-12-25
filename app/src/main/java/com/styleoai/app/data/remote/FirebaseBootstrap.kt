@@ -10,6 +10,7 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.firestore
+import com.google.firebase.functions.FirebaseFunctionsException
 import com.google.firebase.functions.functions
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.storage.FirebaseStorage
@@ -21,10 +22,25 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
+ * Server-authoritative outcome of calling `provisionInitialAdmin` in `asia-south1`.
+ * The Android client NEVER decides or grants admin privileges.
+ */
+sealed interface AdminProvisionResult {
+    data object Granted : AdminProvisionResult
+    data object NotAuthorized : AdminProvisionResult
+    data object AlreadyClaimedByOther : AdminProvisionResult
+    data class Unavailable(val code: String) : AdminProvisionResult
+    data class Error(val code: String, val message: String) : AdminProvisionResult
+}
+
+/**
  * Safe Firebase runtime accessor for BoM 35.1.0 (no .ktx subpackages).
  * Supports Auth, Firestore, Storage, App Check, and FCM bound strictly to app/google-services.json.
  */
 object FirebaseBootstrap {
+    const val ADMIN_FUNCTIONS_REGION = "asia-south1"
+    const val PROVISION_INITIAL_ADMIN_FUNCTION = "provisionInitialAdmin"
+
     fun isConfigured(context: Context): Boolean {
         return try {
             FirebaseApp.getApps(context).isNotEmpty()
@@ -78,30 +94,65 @@ object FirebaseBootstrap {
         }.getOrDefault(false)
     }
 
+    internal fun mapProvisionException(code: FirebaseFunctionsException.Code): AdminProvisionResult {
+        return when (code) {
+            FirebaseFunctionsException.Code.PERMISSION_DENIED -> AdminProvisionResult.NotAuthorized
+            FirebaseFunctionsException.Code.FAILED_PRECONDITION -> AdminProvisionResult.AlreadyClaimedByOther
+            FirebaseFunctionsException.Code.NOT_FOUND,
+            FirebaseFunctionsException.Code.UNAVAILABLE,
+            FirebaseFunctionsException.Code.DEADLINE_EXCEEDED ->
+                AdminProvisionResult.Unavailable(code.name)
+            FirebaseFunctionsException.Code.UNAUTHENTICATED ->
+                AdminProvisionResult.Error(code.name, "Please sign in again with Google and retry.")
+            else ->
+                AdminProvisionResult.Error(code.name, "Admin verification failed (${code.name}).")
+        }
+    }
+
     /**
      * Invokes the server-side `provisionInitialAdmin` Callable Cloud Function (region `asia-south1`)
      * with an EMPTY payload — never sends email, UID, or role from the client.
      * On success, force-refreshes the Firebase ID token and verifies `claims["admin"] == true`.
-     * Silently returns `false` if the caller is unauthorized, not verified, or the function is not deployed yet.
      */
-    suspend fun requestInitialAdminProvisionAndRefresh(context: Context): Boolean {
-        if (!isConfigured(context)) return false
-        val user = authOrNull(context)?.currentUser ?: return false
-        return runCatching {
-            val result = Firebase.functions("asia-south1")
-                .getHttpsCallable("provisionInitialAdmin")
+    suspend fun requestInitialAdminProvisionDetailed(context: Context): AdminProvisionResult {
+        if (!isConfigured(context)) {
+            return AdminProvisionResult.Unavailable("FIREBASE_UNCONFIGURED")
+        }
+        val user = authOrNull(context)?.currentUser
+            ?: return AdminProvisionResult.Error("UNAUTHENTICATED", "Sign in with Google first.")
+        return try {
+            val result = Firebase.functions(ADMIN_FUNCTIONS_REGION)
+                .getHttpsCallable(PROVISION_INITIAL_ADMIN_FUNCTION)
                 .call()
                 .await()
             val payload = result.data as? Map<*, *>
             val approved = payload?.get("admin") == true
-            if (!approved) {
-                false
-            } else {
-                // Always verify against a freshly signed server ID token — never trust callable JSON alone.
-                val refreshed = user.getIdToken(true).await()
-                refreshed.claims["admin"] == true
+            // Always verify against a freshly signed server ID token — never trust callable JSON alone.
+            val refreshed = user.getIdToken(true).await()
+            when {
+                refreshed.claims["admin"] == true -> AdminProvisionResult.Granted
+                !approved -> AdminProvisionResult.NotAuthorized
+                else -> AdminProvisionResult.Error(
+                    "CLAIM_NOT_PRESENT",
+                    "Server did not issue the admin claim yet. Please sign out and back in."
+                )
             }
-        }.getOrDefault(false)
+        } catch (e: FirebaseFunctionsException) {
+            mapProvisionException(e.code)
+        } catch (e: Exception) {
+            AdminProvisionResult.Error(
+                e::class.java.simpleName,
+                "Could not reach admin provisioning service. Check your connection and try again."
+            )
+        }
+    }
+
+    /**
+     * Convenience wrapper for automatic sign-in/bootstrap checks.
+     * Returns `true` strictly when the freshly signed Firebase ID token carries `admin: true`.
+     */
+    suspend fun requestInitialAdminProvisionAndRefresh(context: Context): Boolean {
+        return requestInitialAdminProvisionDetailed(context) is AdminProvisionResult.Granted
     }
 
     suspend fun fetchAndSyncFcmToken(context: Context): String? {

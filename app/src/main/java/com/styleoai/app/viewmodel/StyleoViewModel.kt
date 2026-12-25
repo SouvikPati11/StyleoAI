@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.styleoai.app.BuildConfig
 import com.styleoai.app.data.local.SessionStore
 import com.styleoai.app.data.local.StyleoDatabase
+import com.styleoai.app.data.remote.AdminProvisionResult
 import com.styleoai.app.data.remote.FirebaseBootstrap
 import com.styleoai.app.data.remote.GoogleAuthManager
 import com.styleoai.app.data.remote.GoogleSignInResult
@@ -158,6 +159,9 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val _isCheckingAdminAccess = MutableStateFlow(false)
+    val isCheckingAdminAccess: StateFlow<Boolean> = _isCheckingAdminAccess.asStateFlow()
+
     // Admin State
     val allUsers: StateFlow<List<UserProfile>> = repository.observeAllUsers()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -291,6 +295,37 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
                         error = e.localizedMessage ?: "Google Sign-In failed. Please try again."
                     )
                 }
+            }
+        }
+    }
+
+    fun verifyAdminAccess() {
+        if (_isCheckingAdminAccess.value) return
+        viewModelScope.launch {
+            _isCheckingAdminAccess.value = true
+            try {
+                when (val result = repository.triggerInitialAdminProvisionAndSync()) {
+                    is AdminProvisionResult.Granted -> {
+                        repository.syncAllTemplatesForAdmin()
+                        showToast("Admin access verified via server custom claim.")
+                    }
+                    is AdminProvisionResult.NotAuthorized -> {
+                        showToast("This account is not authorized for initial admin provisioning.")
+                    }
+                    is AdminProvisionResult.AlreadyClaimedByOther -> {
+                        showToast("Initial admin provisioning was already completed for another account.")
+                    }
+                    is AdminProvisionResult.Unavailable -> {
+                        showToast("Admin provisioning service is currently unavailable (${result.code}).")
+                    }
+                    is AdminProvisionResult.Error -> {
+                        showToast(result.message)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                _isCheckingAdminAccess.value = false
             }
         }
     }

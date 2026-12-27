@@ -73,6 +73,22 @@ service cloud.firestore {
       allow write: if false; // Written exclusively by backend with immutable audit trail
     }
 
+    // ---- Template Categories (Admin custom claim only for writes) ----
+    match /categories/{categoryId} {
+      allow read: if isSignedIn() && (resource.data.active == true || isAdmin());
+      allow create, update: if isAdmin()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 2
+        && request.resource.data.name.size() <= 40
+        && request.resource.data.slug is string
+        && request.resource.data.slug.size() >= 2
+        && request.resource.data.active is bool
+        && request.resource.data.sortOrder is int
+        && request.resource.data.sortOrder >= 0
+        && request.resource.data.sortOrder <= 9999;
+      allow delete: if isAdmin();
+    }
+
     // ---- AI Models & Providers ----
     match /ai_models/{modelId} {
       allow read: if isSignedIn() && (resource.data.enabled == true || isAdmin());

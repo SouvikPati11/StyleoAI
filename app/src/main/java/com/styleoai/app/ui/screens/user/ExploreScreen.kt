@@ -22,6 +22,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.styleoai.app.model.StyleTemplate
+import com.styleoai.app.model.TemplateCategory
 import com.styleoai.app.ui.components.*
 import com.styleoai.app.ui.theme.*
 
@@ -29,6 +30,7 @@ import com.styleoai.app.ui.theme.*
 @Composable
 fun ExploreScreen(
     templates: List<StyleTemplate>,
+    managedCategories: List<TemplateCategory>,
     favoriteIds: Set<String>,
     onToggleFavorite: (String) -> Unit,
     onOpenTemplate: (StyleTemplate) -> Unit
@@ -38,8 +40,16 @@ fun ExploreScreen(
     var selectedCategory by remember { mutableStateOf("All") }
     var sortBy by remember { mutableStateOf("Trending") }
 
-    val categories = remember(templates) {
-        listOf("All", "Trending", "Favorites") + templates.map { it.category }.distinct().sorted()
+    val categories = remember(templates, managedCategories) {
+        val dynamicCats = if (managedCategories.isNotEmpty()) {
+            managedCategories.sortedBy { it.sortOrder }.map { it.name }
+        } else {
+            templates.map { it.category }.distinct().sorted()
+        }
+        listOf("All", "Trending", "Favorites") + dynamicCats.distinct()
+    }
+    LaunchedEffect(categories) {
+        if (selectedCategory !in categories) selectedCategory = "All"
     }
     val filtered = remember(templates, search, selectedCategory, sortBy, favoriteIds) {
         templates.filter { tpl ->

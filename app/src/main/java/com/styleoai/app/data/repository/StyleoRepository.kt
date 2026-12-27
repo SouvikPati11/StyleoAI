@@ -4,11 +4,16 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.styleoai.app.BuildConfig
 import com.styleoai.app.data.local.*
+import com.styleoai.app.data.remote.AdminCategorySaveDto
 import com.styleoai.app.data.remote.AdminTemplateSaveDto
+import com.styleoai.app.data.remote.CategoryDto
+import com.styleoai.app.data.remote.CreateOrderRequestDto
 import com.styleoai.app.data.remote.FirebaseBootstrap
 import com.styleoai.app.data.remote.StyleoApiClient
 import com.styleoai.app.data.remote.TemplateDto
+import com.styleoai.app.data.remote.TestPaymentVerifyRequestDto
 import com.styleoai.app.model.*
+import org.json.JSONObject
 import kotlinx.coroutines.flow.*
 import java.io.File
 import java.text.SimpleDateFormat
@@ -20,7 +25,8 @@ class StyleoRepository(
     private val context: Context,
     private val db: StyleoDatabase,
     private val sessionStore: SessionStore,
-    val aiRepository: AiRepository
+    val aiRepository: AiRepository,
+    private val allowLocalTestPayments: Boolean = BuildConfig.ENABLE_SANDBOX_MODE
 ) {
     private val dao = db.dao()
 
@@ -167,6 +173,20 @@ class StyleoRepository(
 
     fun observePublishedTemplates(): Flow<List<StyleTemplate>> =
         dao.observePublishedTemplates().map { list -> list.map { it.toDomain() } }
+
+    fun observeActiveCategories(): Flow<List<TemplateCategory>> =
+        combine(dao.observeActiveCategories(), dao.observePublishedTemplates()) { cats, templates ->
+            cats.map { cat ->
+                cat.toDomain(templateCount = templates.count { it.category.equals(cat.name, ignoreCase = true) })
+            }
+        }
+
+    fun observeAllCategories(): Flow<List<TemplateCategory>> =
+        combine(dao.observeAllCategories(), dao.observeAllTemplates()) { cats, templates ->
+            cats.map { cat ->
+                cat.toDomain(templateCount = templates.count { it.category.equals(cat.name, ignoreCase = true) })
+            }
+        }
 
     fun observeFavoriteIds(uid: String): Flow<Set<String>> =
         dao.observeFavoriteIds(uid).map { it.toSet() }
@@ -364,45 +384,200 @@ class StyleoRepository(
         }
     }
 
-    // ---- Credit Package Purchase (Idempotent sandbox checkout) ----
+    // ---- Razorpay Test Mode / Demo Credit Package Checkout ----
 
-    suspend fun purchaseCreditPackage(uid: String, packageId: String): Result<Unit> {
-        if (!BuildConfig.ENABLE_SANDBOX_MODE) {
+    suspend fun createTestCreditOrder(uid: String, packageId: String): Result<TestPaymentOrder> {
+        val pkg = dao.getPackage(packageId) ?: return Result.failure(IllegalStateException("Package unavailable."))
+        if (StyleoApiClient.isConfigured()) {
+            return runCatching {
+                val api = StyleoApiClient.create(context)
+                    ?: throw IllegalStateException("Backend API client unavailable.")
+                val resp = api.createTestCreditOrder(CreateOrderRequestDto(packageId))
+                if (!resp.isSuccessful) {
+                    val raw = resp.errorBody()?.string().orEmpty()
+                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: "Test order rejected (HTTP ${resp.code()})."
+                    throw IllegalStateException(msg)
+                }
+                val body = resp.body() ?: throw IllegalStateException("Empty test order response.")
+                if (!body.mode.equals("TEST", ignoreCase = true)) {
+                    throw IllegalStateException("Refusing non-TEST mode order inside Test Mode checkout.")
+                }
+                TestPaymentOrder(
+                    orderId = body.orderId,
+                    packageId = pkg.id,
+                    packageName = pkg.name,
+                    amountInr = body.amountPaise / 100.0,
+                    amountPaise = body.amountPaise,
+                    currency = body.currency,
+                    keyId = body.keyId,
+                    credits = body.credits.takeIf { it > 0 } ?: pkg.credits,
+                    bonusCredits = body.bonusCredits.takeIf { it >= 0 } ?: pkg.bonusCredits,
+                    isBackendBacked = true
+                )
+            }
+        }
+        if (!allowLocalTestPayments) {
             return Result.failure(
                 IllegalStateException(
-                    BillingPolicyGuard.resolve(
-                        enableSandbox = false,
-                        backendConfigured = StyleoApiClient.isConfigured()
-                    ).disclosureMessage
+                    "Razorpay Test Mode requires the backend API URL (STYLEO_API_BASE_URL) with TEST keys configured."
                 )
             )
         }
-        return try {
-            val pkg = dao.getPackage(packageId) ?: return Result.failure(IllegalStateException("Package unavailable."))
-            val now = System.currentTimeMillis()
-            val payId = newId("pay")
-            val idempotency = "pkg_${uid}_${packageId}_${now / 3000L}"
-            if (dao.getPaymentByIdempotencyKey(idempotency) != null) {
-                return Result.failure(IllegalStateException("Duplicate checkout ignored."))
-            }
-            val totalCredits = pkg.credits + pkg.bonusCredits
-            val fee = (pkg.priceInr * 0.02)
-            db.withTransaction {
-                dao.upsertPayment(
-                    PaymentEntity(
-                        id = payId,
-                        userId = uid,
-                        kind = PaymentKind.CREDIT_PACKAGE.name,
-                        referenceId = pkg.id,
-                        description = "${pkg.name} (${pkg.credits} + ${pkg.bonusCredits} bonus credits · Sandbox)",
-                        amountInr = pkg.priceInr,
-                        feeInr = fee,
-                        status = PaymentStatus.SUCCESS.name,
-                        providerRef = "rzp_sandbox_${payId.takeLast(6)}",
-                        idempotencyKey = idempotency,
-                        timestamp = now
+        val orderId = "order_demo_${UUID.randomUUID().toString().take(12)}"
+        return Result.success(
+            TestPaymentOrder(
+                orderId = orderId,
+                packageId = pkg.id,
+                packageName = pkg.name,
+                amountInr = pkg.priceInr,
+                amountPaise = Math.round(pkg.priceInr * 100.0),
+                currency = "INR",
+                keyId = "rzp_test_demo_local",
+                credits = pkg.credits,
+                bonusCredits = pkg.bonusCredits,
+                isBackendBacked = false
+            )
+        )
+    }
+
+    suspend fun completeTestCreditOrder(
+        uid: String,
+        order: TestPaymentOrder,
+        outcome: TestPaymentOutcome
+    ): Result<TestPaymentResult> {
+        val pkg = dao.getPackage(order.packageId) ?: return Result.failure(IllegalStateException("Package unavailable."))
+        val now = System.currentTimeMillis()
+        val idempotency = "test_${order.orderId}"
+
+        if (order.isBackendBacked && StyleoApiClient.isConfigured()) {
+            return runCatching {
+                val api = StyleoApiClient.create(context)
+                    ?: throw IllegalStateException("Backend API client unavailable.")
+                val resp = api.verifyTestPayment(
+                    TestPaymentVerifyRequestDto(
+                        packageId = order.packageId,
+                        orderId = order.orderId,
+                        outcome = outcome.name
                     )
                 )
+                val body = resp.body()
+                if (!resp.isSuccessful || body == null) {
+                    val raw = resp.errorBody()?.string().orEmpty()
+                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: "Verification failed (HTTP ${resp.code()})."
+                    throw IllegalStateException(msg)
+                }
+                val payId = body.paymentId ?: "pay_test_${now % 1000000}"
+                val status = when {
+                    body.status.equals("SUCCESS", true) && body.signatureVerified -> PaymentStatus.SUCCESS
+                    body.status.equals("CANCELLED", true) -> PaymentStatus.FAILED
+                    else -> PaymentStatus.FAILED
+                }
+                recordTestPaymentLocally(
+                    uid = uid,
+                    pkg = pkg,
+                    orderId = order.orderId,
+                    paymentId = payId,
+                    status = status,
+                    idempotencyKey = idempotency,
+                    noteSuffix = "TEST MODE · ${if (body.signatureVerified) "Server HMAC Verified" else body.status}",
+                    creditWallet = status == PaymentStatus.SUCCESS && body.signatureVerified,
+                    now = now
+                )
+                TestPaymentResult(
+                    orderId = order.orderId,
+                    paymentId = body.paymentId,
+                    outcome = outcome,
+                    statusMessage = body.message.ifBlank {
+                        when (outcome) {
+                            TestPaymentOutcome.SUCCESS -> "Test payment verified on server. ${body.creditsAdded} credits added."
+                            TestPaymentOutcome.FAILURE -> "Test payment marked as FAILED. No credits added."
+                            TestPaymentOutcome.CANCELLED -> "Test payment cancelled. No credits added."
+                        }
+                    },
+                    serverVerified = body.signatureVerified,
+                    creditsAdded = if (status == PaymentStatus.SUCCESS && body.signatureVerified) body.creditsAdded else 0
+                )
+            }
+        }
+
+        if (!allowLocalTestPayments) {
+            return Result.failure(
+                IllegalStateException("Demo test payments without backend require a debug sandbox build.")
+            )
+        }
+
+        return try {
+            val payId = "pay_demo_${UUID.randomUUID().toString().take(10)}"
+            val isSuccess = outcome == TestPaymentOutcome.SUCCESS
+            val status = if (isSuccess) PaymentStatus.SUCCESS else PaymentStatus.FAILED
+            val added = recordTestPaymentLocally(
+                uid = uid,
+                pkg = pkg,
+                orderId = order.orderId,
+                paymentId = payId,
+                status = status,
+                idempotencyKey = idempotency,
+                noteSuffix = when (outcome) {
+                    TestPaymentOutcome.SUCCESS -> "DEMO TEST MODE (Local Sandbox)"
+                    TestPaymentOutcome.FAILURE -> "DEMO TEST MODE (Simulated Failure)"
+                    TestPaymentOutcome.CANCELLED -> "DEMO TEST MODE (Cancelled)"
+                },
+                creditWallet = isSuccess,
+                now = now
+            )
+            Result.success(
+                TestPaymentResult(
+                    orderId = order.orderId,
+                    paymentId = if (outcome == TestPaymentOutcome.CANCELLED) null else payId,
+                    outcome = outcome,
+                    statusMessage = when (outcome) {
+                        TestPaymentOutcome.SUCCESS -> "Demo test payment succeeded (no real charge). $added credits added locally."
+                        TestPaymentOutcome.FAILURE -> "Simulated payment failure recorded. No credits added."
+                        TestPaymentOutcome.CANCELLED -> "Test payment cancelled by user. No credits added."
+                    },
+                    serverVerified = false,
+                    creditsAdded = added
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun recordTestPaymentLocally(
+        uid: String,
+        pkg: CreditPackageEntity,
+        orderId: String,
+        paymentId: String,
+        status: PaymentStatus,
+        idempotencyKey: String,
+        noteSuffix: String,
+        creditWallet: Boolean,
+        now: Long
+    ): Int {
+        var added = 0
+        db.withTransaction {
+            if (dao.getPaymentByIdempotencyKey(idempotencyKey) != null) return@withTransaction
+            val totalCredits = pkg.credits + pkg.bonusCredits
+            val fee = pkg.priceInr * 0.02
+            dao.upsertPayment(
+                PaymentEntity(
+                    id = paymentId,
+                    userId = uid,
+                    kind = PaymentKind.CREDIT_PACKAGE.name,
+                    referenceId = pkg.id,
+                    description = "${pkg.name} (${pkg.credits} + ${pkg.bonusCredits} bonus · $noteSuffix)",
+                    amountInr = pkg.priceInr,
+                    feeInr = if (creditWallet) fee else 0.0,
+                    status = status.name,
+                    providerRef = "$orderId|$paymentId",
+                    idempotencyKey = idempotencyKey,
+                    timestamp = now
+                )
+            )
+            if (creditWallet) {
                 val wallet = dao.getWallet(uid) ?: WalletEntity(uid, 0, 0, 0, 0, now)
                 val prev = wallet.paidCredits + wallet.bonusCredits + wallet.trialCredits
                 dao.upsertWallet(
@@ -420,17 +595,16 @@ class StyleoRepository(
                         amount = totalCredits,
                         previousBalance = prev,
                         newBalance = prev + totalCredits,
-                        referenceId = payId,
-                        note = "${pkg.name} purchase (+${pkg.bonusCredits} bonus)",
+                        referenceId = paymentId,
+                        note = "${pkg.name} ($noteSuffix)",
                         status = "COMPLETED",
                         timestamp = now
                     )
                 )
+                added = totalCredits
             }
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
         }
+        return added
     }
 
     // ---- Atomic Credit Reservation + Async AI Generation Job ----
@@ -585,6 +759,7 @@ class StyleoRepository(
                 jobId = job.id,
                 generationType = GenerationType.entries.firstOrNull { it.name == job.generationType } ?: GenerationType.TEXT_TO_IMAGE,
                 templateId = job.templateId,
+                templateCategory = template?.category,
                 userInstruction = job.userInstruction,
                 prompt = job.prompt,
                 negativePrompt = template?.negativePrompt.orEmpty(),
@@ -756,8 +931,8 @@ class StyleoRepository(
             id = id,
             name = name.trim(),
             description = description.trim(),
-            category = category.trim().ifBlank { "Editorial" },
-            previewImageUri = previewImageUri.ifBlank { "res://img_tpl_editorial" },
+            category = category.trim().ifBlank { "Cyberpunk" },
+            previewImageUri = previewImageUri.ifBlank { "res://img_tpl_cyberpunk" },
             referenceImageUri = referenceImageUri?.takeIf { it.isNotBlank() },
             generationType = generationType.name,
             prompt = prompt.trim(),
@@ -954,6 +1129,243 @@ class StyleoRepository(
                 prev.name, "DELETED", System.currentTimeMillis()
             )
         )
+    }
+
+    // ---- Admin Category Management System ----
+
+    private fun slugifyCategory(name: String): String =
+        name.trim().lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+            .ifBlank { "category" }
+
+    suspend fun syncCategoriesFromBackend(isAdmin: Boolean): Result<Int> {
+        val api = StyleoApiClient.create(context) ?: return Result.success(0)
+        return runCatching {
+            val resp = if (isAdmin) api.adminGetAllCategories() else api.getActiveCategories()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Category sync failed (HTTP ${resp.code()}).")
+            }
+            val remote = resp.body()?.categories.orEmpty()
+            val now = System.currentTimeMillis()
+            db.withTransaction {
+                remote.forEach { dto ->
+                    val existing = dao.getCategory(dto.id)
+                    dao.upsertCategory(
+                        CategoryEntity(
+                            id = dto.id,
+                            name = dto.name,
+                            slug = dto.slug,
+                            description = dto.description,
+                            sortOrder = dto.sortOrder,
+                            active = dto.active,
+                            createdAt = existing?.createdAt ?: now,
+                            updatedAt = now
+                        )
+                    )
+                }
+            }
+            remote.size
+        }
+    }
+
+    suspend fun adminCreateCategory(
+        adminUid: String,
+        name: String,
+        description: String,
+        sortOrder: Int,
+        active: Boolean
+    ): Result<TemplateCategory> {
+        val trimmed = name.trim()
+        if (trimmed.length < 2 || trimmed.length > 40) {
+            return Result.failure(IllegalArgumentException("Category name must be between 2 and 40 characters."))
+        }
+        val slug = slugifyCategory(trimmed)
+        if (dao.getCategoryBySlug(slug) != null) {
+            return Result.failure(IllegalArgumentException("A category named \"$trimmed\" already exists."))
+        }
+        val now = System.currentTimeMillis()
+        var entity = CategoryEntity(
+            id = "cat_${slug.replace('-', '_')}_${UUID.randomUUID().toString().take(4)}",
+            name = trimmed,
+            slug = slug,
+            description = description.trim().take(200),
+            sortOrder = sortOrder.coerceIn(0, 9999),
+            active = active,
+            createdAt = now,
+            updatedAt = now
+        )
+        if (StyleoApiClient.isConfigured()) {
+            val api = StyleoApiClient.create(context)
+                ?: return Result.failure(IllegalStateException("Backend API client unavailable."))
+            val resp = runCatching {
+                api.adminCreateCategory(
+                    AdminCategorySaveDto(entity.name, entity.description, entity.sortOrder, entity.active)
+                )
+            }.getOrElse { return Result.failure(it) }
+            if (!resp.isSuccessful) {
+                val raw = resp.errorBody()?.string().orEmpty()
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: "Backend rejected category creation (HTTP ${resp.code()})."
+                return Result.failure(IllegalStateException(msg))
+            }
+            resp.body()?.category?.let { dto ->
+                entity = entity.copy(id = dto.id, name = dto.name, slug = dto.slug)
+            }
+        }
+        db.withTransaction {
+            dao.upsertCategory(entity)
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, "CREATE_CATEGORY", "categories", entity.id,
+                    "none", "${entity.name} (active=${entity.active})", now
+                )
+            )
+        }
+        return Result.success(entity.toDomain())
+    }
+
+    suspend fun adminUpdateCategory(
+        adminUid: String,
+        categoryId: String,
+        name: String,
+        description: String,
+        sortOrder: Int,
+        active: Boolean
+    ): Result<TemplateCategory> {
+        val prev = dao.getCategory(categoryId)
+            ?: return Result.failure(IllegalStateException("Category not found."))
+        val trimmed = name.trim()
+        if (trimmed.length < 2 || trimmed.length > 40) {
+            return Result.failure(IllegalArgumentException("Category name must be between 2 and 40 characters."))
+        }
+        val slug = slugifyCategory(trimmed)
+        val duplicate = dao.getCategoryBySlug(slug)
+        if (duplicate != null && duplicate.id != categoryId) {
+            return Result.failure(IllegalArgumentException("Another category already uses the name \"$trimmed\"."))
+        }
+        val now = System.currentTimeMillis()
+        val updated = prev.copy(
+            name = trimmed,
+            slug = slug,
+            description = description.trim().take(200),
+            sortOrder = sortOrder.coerceIn(0, 9999),
+            active = active,
+            updatedAt = now
+        )
+        if (StyleoApiClient.isConfigured()) {
+            val api = StyleoApiClient.create(context)
+                ?: return Result.failure(IllegalStateException("Backend API client unavailable."))
+            val resp = runCatching {
+                api.adminUpdateCategory(
+                    categoryId,
+                    AdminCategorySaveDto(updated.name, updated.description, updated.sortOrder, updated.active)
+                )
+            }.getOrElse { return Result.failure(it) }
+            if (!resp.isSuccessful) {
+                val raw = resp.errorBody()?.string().orEmpty()
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: "Backend rejected category update (HTTP ${resp.code()})."
+                return Result.failure(IllegalStateException(msg))
+            }
+        }
+        db.withTransaction {
+            dao.upsertCategory(updated)
+            if (!prev.name.equals(updated.name, ignoreCase = false)) {
+                dao.renameTemplateCategory(prev.name, updated.name, now)
+            }
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, "UPDATE_CATEGORY", "categories", categoryId,
+                    "${prev.name} (active=${prev.active})", "${updated.name} (active=${updated.active})", now
+                )
+            )
+        }
+        val count = dao.countTemplatesInCategory(updated.name)
+        return Result.success(updated.toDomain(count))
+    }
+
+    suspend fun adminDeleteCategory(
+        adminUid: String,
+        categoryId: String,
+        reassignToCategoryId: String? = null
+    ): Result<Unit> {
+        val target = dao.getCategory(categoryId)
+            ?: return Result.failure(IllegalStateException("Category not found."))
+        val count = dao.countTemplatesInCategory(target.name)
+        val reassignTarget = reassignToCategoryId?.takeIf { it.isNotBlank() }?.let { dao.getCategory(it) }
+
+        if (count > 0 && reassignTarget == null) {
+            return Result.failure(
+                IllegalStateException("Cannot delete \"${target.name}\" because $count template(s) are assigned to it. Choose a category to reassign them first.")
+            )
+        }
+        if (reassignTarget != null && reassignTarget.id == categoryId) {
+            return Result.failure(IllegalArgumentException("Cannot reassign templates to the same category being deleted."))
+        }
+        if (StyleoApiClient.isConfigured()) {
+            val api = StyleoApiClient.create(context)
+                ?: return Result.failure(IllegalStateException("Backend API client unavailable."))
+            val resp = runCatching {
+                api.adminDeleteCategory(categoryId, reassignTarget?.id)
+            }.getOrElse { return Result.failure(it) }
+            if (!resp.isSuccessful) {
+                val raw = resp.errorBody()?.string().orEmpty()
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: "Backend rejected category deletion (HTTP ${resp.code()})."
+                return Result.failure(IllegalStateException(msg))
+            }
+        }
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            if (count > 0 && reassignTarget != null) {
+                dao.renameTemplateCategory(target.name, reassignTarget.name, now)
+            }
+            dao.deleteCategory(categoryId)
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, "DELETE_CATEGORY", "categories", categoryId,
+                    "${target.name} ($count templates)",
+                    if (reassignTarget != null) "DELETED -> reassigned to ${reassignTarget.name}" else "DELETED",
+                    now
+                )
+            )
+        }
+        return Result.success(Unit)
+    }
+
+    suspend fun adminMoveTemplateToCategory(
+        adminUid: String,
+        templateId: String,
+        targetCategoryId: String
+    ): Result<Unit> {
+        val tpl = dao.getTemplate(templateId)
+            ?: return Result.failure(IllegalStateException("Template not found."))
+        val targetCat = dao.getCategory(targetCategoryId)
+            ?: return Result.failure(IllegalStateException("Target category not found."))
+        if (tpl.category.equals(targetCat.name, ignoreCase = false)) {
+            return Result.success(Unit)
+        }
+        val updated = tpl.copy(category = targetCat.name, updatedAt = System.currentTimeMillis())
+        if (StyleoApiClient.isConfigured()) {
+            val api = StyleoApiClient.create(context)
+                ?: return Result.failure(IllegalStateException("Backend API client unavailable."))
+            val resp = runCatching { api.adminSaveTemplate(updated.toAdminSaveDto()) }
+                .getOrElse { return Result.failure(it) }
+            if (!resp.isSuccessful) {
+                return Result.failure(IllegalStateException("Backend rejected template reassignment (HTTP ${resp.code()})."))
+            }
+        }
+        db.withTransaction {
+            dao.updateTemplateCategory(templateId, targetCat.name, updated.updatedAt)
+            dao.insertAuditLog(
+                AdminAuditLogEntity(
+                    newId("log"), adminUid, "MOVE_TEMPLATE_CATEGORY", "templates", templateId,
+                    tpl.category, targetCat.name, updated.updatedAt
+                )
+            )
+        }
+        return Result.success(Unit)
     }
 
     suspend fun adminUpdateModel(adminUid: String, model: AiModelConfig) {

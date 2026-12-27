@@ -65,6 +65,18 @@ data class TemplateEntity(
     val updatedAt: Long
 )
 
+@Entity(tableName = "categories")
+data class CategoryEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val slug: String,
+    val description: String,
+    val sortOrder: Int,
+    val active: Boolean,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
 @Entity(tableName = "template_versions")
 data class TemplateVersionEntity(
     @PrimaryKey val id: String,

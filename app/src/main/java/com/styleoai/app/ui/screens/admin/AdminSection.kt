@@ -12,6 +12,7 @@ enum class AdminSection(
     DASHBOARD("Dashboard", "Home", Icons.Outlined.Dashboard),
     USERS("Users", "Users", Icons.Outlined.People),
     TEMPLATES("Templates", "Templates", Icons.Outlined.Style),
+    CATEGORIES("Categories", "Categories", Icons.Outlined.Category),
     MODELS("AI Models", "Models", Icons.Outlined.Memory),
     GENERATIONS("Generations", "Jobs", Icons.Outlined.AutoAwesome),
     PLANS("Plans", "Plans", Icons.Outlined.WorkspacePremium),

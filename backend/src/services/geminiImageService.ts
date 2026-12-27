@@ -16,6 +16,7 @@ export interface ImageGenerationInput {
   inputImageMimeType?: string;
   inputImageStoragePath?: string;
   isTemplateGeneration?: boolean;
+  templateCategory?: string;
 }
 
 export interface ImageGenerationOutput {
@@ -97,6 +98,7 @@ export class GeminiImageProviderAdapter implements ImageProviderAdapter {
       input.generationType === 'IMAGE_TO_IMAGE' && input.isTemplateGeneration
         ? 'Transform the provided user photograph according to the following style direction while preserving the main subject identity, facial features, pose, and natural likeness:'
         : '',
+      input.templateCategory?.trim() ? `Visual style category: ${input.templateCategory.trim()}.` : '',
       input.prompt.trim(),
       `Target aspect ratio: ${input.aspectRatio}.`,
       `Target resolution tier: ${input.resolution}.`,

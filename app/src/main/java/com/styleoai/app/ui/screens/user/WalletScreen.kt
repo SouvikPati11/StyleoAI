@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,6 +24,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.styleoai.app.model.CreditPackage
 import com.styleoai.app.model.CreditTransaction
+import com.styleoai.app.model.TestPaymentOrder
+import com.styleoai.app.model.TestPaymentOutcome
+import com.styleoai.app.model.TestPaymentResult
 import com.styleoai.app.model.WalletSummary
 import com.styleoai.app.ui.components.*
 import com.styleoai.app.ui.theme.*
@@ -32,7 +36,13 @@ fun WalletScreen(
     wallet: WalletSummary?,
     packages: List<CreditPackage>,
     transactions: List<CreditTransaction>,
+    activeTestOrder: TestPaymentOrder?,
+    isProcessingTestPayment: Boolean,
+    lastTestPaymentResult: TestPaymentResult?,
     onBuyPackage: (String) -> Unit,
+    onResolveTestPayment: (TestPaymentOutcome) -> Unit,
+    onDismissTestOrder: () -> Unit,
+    onClearTestResult: () -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -130,11 +140,85 @@ fun WalletScreen(
         }
 
         item {
-            FirebaseNoticeBanner("Sandbox wallet checkout — real Razorpay / Google Play Billing verification activates in production.")
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = c.warningContainer,
+                border = BorderStroke(1.dp, c.warning.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth().testTag("test_mode_payment_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.Science, contentDescription = "Test mode", tint = c.warning, modifier = Modifier.size(22.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "TEST MODE · DEMO PAYMENT",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = c.warning
+                        )
+                        Text(
+                            "Uses Razorpay Test Mode only (no real money is charged). Live payments remain disabled.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.textPrimary
+                        )
+                    }
+                }
+            }
+        }
+
+        if (isProcessingTestPayment && activeTestOrder == null) {
+            item {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = c.primary,
+                    trackColor = c.primaryContainer
+                )
+            }
+        }
+
+        lastTestPaymentResult?.let { result ->
+            item {
+                val ok = result.outcome == TestPaymentOutcome.SUCCESS
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (ok) c.successContainer else c.errorContainer,
+                    border = BorderStroke(1.dp, (if (ok) c.success else c.error).copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth().testTag("test_payment_result_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = when (result.outcome) {
+                                    TestPaymentOutcome.SUCCESS -> "TEST PAYMENT SUCCESS"
+                                    TestPaymentOutcome.FAILURE -> "TEST PAYMENT FAILED"
+                                    TestPaymentOutcome.CANCELLED -> "TEST PAYMENT CANCELLED"
+                                },
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (ok) c.success else c.error
+                            )
+                            Text(result.statusMessage, style = MaterialTheme.typography.bodySmall, color = c.textPrimary)
+                            Text(
+                                "Order: ${result.orderId} · ${if (result.serverVerified) "Server HMAC Verified" else "Local Sandbox"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textSecondary
+                            )
+                        }
+                        IconButton(onClick = onClearTestResult) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Dismiss payment status", tint = c.textSecondary)
+                        }
+                    }
+                }
+            }
         }
 
         item {
-            SectionHeader("Buy Credits")
+            SectionHeader("Buy Credits (Demo / Test Mode)")
         }
 
         items(packages.filter { it.available }, key = { it.id }) { pkg ->
@@ -229,6 +313,80 @@ fun WalletScreen(
                 }
             }
         }
+    }
+
+    activeTestOrder?.let { order ->
+        AlertDialog(
+            onDismissRequest = { if (!isProcessingTestPayment) onDismissTestOrder() },
+            containerColor = c.cardElevated,
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    StatusBadge("TEST MODE · DEMO PAYMENT", c.warning, c.warningContainer)
+                    Text(
+                        "Razorpay Test Checkout",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        color = c.textPrimary
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "${order.packageName} · ${order.credits} + ${order.bonusCredits} bonus credits",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = c.textPrimary
+                    )
+                    Text(
+                        "Amount: ${formatInr(order.amountInr)} (No real money will be charged)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.textSecondary
+                    )
+                    Text(
+                        "Order ID: ${order.orderId}\nKey: ${order.keyId}\nVerification: ${if (order.isBackendBacked) "Backend HMAC-SHA256" else "Local Debug Sandbox"}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = c.textTertiary
+                    )
+                    if (isProcessingTestPayment) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            color = c.primary,
+                            trackColor = c.primaryContainer
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        onClick = { onResolveTestPayment(TestPaymentOutcome.SUCCESS) },
+                        enabled = !isProcessingTestPayment,
+                        colors = ButtonDefaults.buttonColors(containerColor = c.success),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("test_pay_success_button")
+                    ) {
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Simulate Success", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = { onResolveTestPayment(TestPaymentOutcome.FAILURE) },
+                        enabled = !isProcessingTestPayment,
+                        border = BorderStroke(1.dp, c.error.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("test_pay_fail_button")
+                    ) {
+                        Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = c.error, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Simulate Failure", color = c.error, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = { onResolveTestPayment(TestPaymentOutcome.CANCELLED) },
+                    enabled = !isProcessingTestPayment,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("test_pay_cancel_button")
+                ) {
+                    Text("Cancel Payment", color = c.textSecondary)
+                }
+            }
+        )
     }
 }
 

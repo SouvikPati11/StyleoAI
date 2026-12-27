@@ -14,6 +14,7 @@ import com.styleoai.app.BuildConfig
         WalletEntity::class,
         CreditTransactionEntity::class,
         TemplateEntity::class,
+        CategoryEntity::class,
         TemplateVersionEntity::class,
         FavoriteTemplateEntity::class,
         AiModelEntity::class,
@@ -27,7 +28,7 @@ import com.styleoai.app.BuildConfig
         AppSettingsEntity::class,
         AdminAuditLogEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class StyleoDatabase : RoomDatabase() {
@@ -66,6 +67,42 @@ abstract class StyleoDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS categories (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        slug TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        sortOrder INTEGER NOT NULL,
+                        active INTEGER NOT NULL,
+                        createdAt INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                // Remove obsolete Styleo Pro Editorial model cleanly without losing user data
+                db.execSQL("UPDATE templates SET modelId = 'model_studio_fast' WHERE modelId = 'model_studio_pro'")
+                db.execSQL("UPDATE template_versions SET modelId = 'model_studio_fast' WHERE modelId = 'model_studio_pro'")
+                db.execSQL("UPDATE generation_jobs SET modelId = 'model_studio_fast' WHERE modelId = 'model_studio_pro'")
+                db.execSQL("DELETE FROM ai_models WHERE id = 'model_studio_pro'")
+                db.execSQL("UPDATE ai_models SET supportedResolutions = '1K,2K,4K' WHERE id = 'model_studio_fast'")
+                // Apply Cyberpunk, Both, 3:4, and 2K defaults to relevant templates
+                db.execSQL(
+                    "UPDATE templates SET category = 'Cyberpunk', generationType = 'BOTH', aspectRatio = '3:4', resolution = '2K' WHERE id IN ('tpl_cyberpunk_neon', 'tpl_prism_studio')"
+                )
+                db.execSQL(
+                    "UPDATE templates SET generationType = 'BOTH', aspectRatio = '3:4', resolution = '2K' WHERE id IN ('tpl_velvet_editorial', 'tpl_ethereal_twilight')"
+                )
+                // Update plan copy away from removed Pro Editorial label
+                db.execSQL(
+                    "UPDATE subscription_plans SET features = REPLACE(features, 'Pro Editorial', 'Studio') WHERE features LIKE '%Pro Editorial%'"
+                )
+            }
+        }
+
         fun getInstance(context: Context): StyleoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -73,7 +110,7 @@ abstract class StyleoDatabase : RoomDatabase() {
                     StyleoDatabase::class.java,
                     "styleoai_local_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
@@ -94,7 +131,7 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                 defaultTrialPlanId = "plan_pro_monthly",
                 rateLimitPerMinute = 10,
                 announcementBanner = if (BuildConfig.ENABLE_SANDBOX_MODE) {
-                    "Debug sandbox active — connect your new Firebase project & backend URL for live Gemini generation."
+                    "Debug sandbox active — connect your Firebase project & backend URL for live Gemini generation."
                 } else {
                     ""
                 },
@@ -104,12 +141,18 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
         )
     }
 
+    // Ensure removed Styleo Pro Editorial model is never retained in existing installs
+    if (dao.getModel("model_studio_pro") != null) {
+        dao.reassignTemplateModels("model_studio_pro", "model_studio_fast")
+        dao.deleteModelById("model_studio_pro")
+    }
+
     if (dao.countModels() == 0) {
         dao.upsertModels(
             listOf(
                 AiModelEntity(
                     id = "model_studio_fast",
-                    providerName = "Gemini (via Firebase AI Logic)",
+                    providerName = "Gemini (via Backend)",
                     adapterKey = "gemini_image_standard",
                     displayName = "Styleo Flash Image",
                     tier = "STANDARD",
@@ -122,26 +165,6 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                     creditCost = 2,
                     estimatedCostPerGenInr = 2.80,
                     supportedRatios = "1:1,3:4,16:9,9:16",
-                    supportedResolutions = "1K,2K",
-                    healthStatus = "REQUIRES_FIREBASE",
-                    totalCalls = 0,
-                    failedCalls = 0
-                ),
-                AiModelEntity(
-                    id = "model_studio_pro",
-                    providerName = "Gemini (via Firebase AI Logic)",
-                    adapterKey = "gemini_image_pro",
-                    displayName = "Styleo Pro Editorial",
-                    tier = "PREMIUM",
-                    enabled = true,
-                    supportsT2i = true,
-                    supportsI2i = true,
-                    defaultForT2i = false,
-                    defaultForI2i = false,
-                    fallbackModelId = "model_studio_fast",
-                    creditCost = 5,
-                    estimatedCostPerGenInr = 6.50,
-                    supportedRatios = "1:1,3:4,16:9,9:16",
                     supportedResolutions = "1K,2K,4K",
                     healthStatus = "REQUIRES_FIREBASE",
                     totalCalls = 0,
@@ -149,7 +172,7 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                 ),
                 AiModelEntity(
                     id = "model_studio_lite",
-                    providerName = "Gemini (via Firebase AI Logic)",
+                    providerName = "Gemini (via Backend)",
                     adapterKey = "gemini_image_lite",
                     displayName = "Styleo Lite Instant",
                     tier = "ECONOMY",
@@ -162,10 +185,57 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                     creditCost = 1,
                     estimatedCostPerGenInr = 1.40,
                     supportedRatios = "1:1,3:4",
-                    supportedResolutions = "1K",
+                    supportedResolutions = "1K,2K",
                     healthStatus = "REQUIRES_FIREBASE",
                     totalCalls = 0,
                     failedCalls = 0
+                )
+            )
+        )
+    }
+
+    if (dao.countCategories() == 0) {
+        dao.upsertCategories(
+            listOf(
+                CategoryEntity(
+                    id = "cat_cyberpunk",
+                    name = "Cyberpunk",
+                    slug = "cyberpunk",
+                    description = "Neon-lit futuristic portraits, wet city reflections, and holographic studio aesthetics.",
+                    sortOrder = 1,
+                    active = true,
+                    createdAt = now,
+                    updatedAt = now
+                ),
+                CategoryEntity(
+                    id = "cat_editorial",
+                    name = "Editorial",
+                    slug = "editorial",
+                    description = "Luxury magazine fashion lighting and high-fashion studio composition.",
+                    sortOrder = 2,
+                    active = true,
+                    createdAt = now,
+                    updatedAt = now
+                ),
+                CategoryEntity(
+                    id = "cat_fantasy",
+                    name = "Fantasy",
+                    slug = "fantasy",
+                    description = "Dreamy golden-hour glow, luminous particles, and cinematic atmosphere.",
+                    sortOrder = 3,
+                    active = true,
+                    createdAt = now,
+                    updatedAt = now
+                ),
+                CategoryEntity(
+                    id = "cat_studio",
+                    name = "Studio",
+                    slug = "studio",
+                    description = "Clean portrait studio backdrops with sculpted rim lighting.",
+                    sortOrder = 4,
+                    active = true,
+                    createdAt = now,
+                    updatedAt = now
                 )
             )
         )
@@ -176,14 +246,14 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
             TemplateEntity(
                 id = "tpl_cyberpunk_neon",
                 name = "Neon Tokyo Rain",
-                description = "Futuristic wet-street cyberpunk portrait with electric violet and cyan rim lighting.",
+                description = "Futuristic wet-street Cyberpunk portrait with electric violet and cyan rim lighting.",
                 category = "Cyberpunk",
                 previewImageUri = "res://img_tpl_cyberpunk",
                 referenceImageUri = null,
                 generationType = "BOTH",
-                prompt = "High-fashion futuristic portrait in Tokyo rain at night, glowing neon violet and electric cyan rim lighting reflecting off sleek jacket and wet streets, shallow depth of field, photorealistic editorial photography",
+                prompt = "High-fashion Cyberpunk portrait in Tokyo rain at night, glowing neon violet and electric cyan rim lighting reflecting off sleek jacket and wet streets, shallow depth of field, photorealistic photography",
                 negativePrompt = "blurry, watermark, distorted hands, extra limbs, low quality",
-                modelId = "model_studio_pro",
+                modelId = "model_studio_fast",
                 creditCost = 4,
                 aspectRatio = "3:4",
                 resolution = "2K",
@@ -196,17 +266,17 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                 updatedAt = now - 86_400_000L * 2
             ),
             TemplateEntity(
-                id = "tpl_velvet_editorial",
-                name = "Velvet Magazine Cover",
-                description = "Timeless luxury studio portrait with champagne key lighting on deep obsidian velvet.",
-                category = "Editorial",
-                previewImageUri = "res://img_tpl_editorial",
+                id = "tpl_prism_studio",
+                name = "Prism Holo Cyberpunk",
+                description = "Futuristic Cyberpunk studio scene with holographic violet beams and floating glass lenses.",
+                category = "Cyberpunk",
+                previewImageUri = "res://img_hero_studio",
                 referenceImageUri = null,
                 generationType = "BOTH",
-                prompt = "Luxury magazine studio fashion portrait, dramatic soft violet and warm champagne key lighting against dark obsidian velvet backdrop, ultra crisp high-resolution editorial photography, minimalist styling",
-                negativePrompt = "oversaturated, harsh flash, cartoon, text overlay",
-                modelId = "model_studio_pro",
-                creditCost = 5,
+                prompt = "Ultra-sleek futuristic Cyberpunk creative studio portrait, deep obsidian-purple atmospheric background with glowing neon violet and electric blue holographic light beams, floating glassmorphic prism lenses, bokeh orbs",
+                negativePrompt = "cluttered background, low resolution, text",
+                modelId = "model_studio_fast",
+                creditCost = 3,
                 aspectRatio = "3:4",
                 resolution = "2K",
                 trending = true,
@@ -218,19 +288,19 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                 updatedAt = now - 86_400_000L * 1
             ),
             TemplateEntity(
-                id = "tpl_ethereal_twilight",
-                name = "Golden Twilight Glow",
-                description = "Dreamy golden-hour fantasy portrait immersed in luminous particles and indigo mist.",
-                category = "Fantasy",
-                previewImageUri = "res://img_tpl_fantasy",
+                id = "tpl_velvet_editorial",
+                name = "Velvet Neon Cover",
+                description = "Luxury Cyberpunk-accented studio portrait with soft violet and warm champagne key lighting.",
+                category = "Editorial",
+                previewImageUri = "res://img_tpl_editorial",
                 referenceImageUri = null,
-                generationType = "IMAGE_TO_IMAGE",
-                prompt = "Ethereal artistic golden-hour portrait surrounded by delicate floating luminous light particles and twilight purple-indigo mist, painterly cinematic lighting, dreamy luxury fantasy photography",
-                negativePrompt = "flat lighting, grainy, cropped face, watermark",
+                generationType = "BOTH",
+                prompt = "Luxury magazine studio fashion portrait with subtle Cyberpunk neon violet and warm champagne key lighting against dark obsidian velvet backdrop, ultra crisp 2K high-resolution photography, minimalist styling",
+                negativePrompt = "oversaturated, harsh flash, cartoon, text overlay",
                 modelId = "model_studio_fast",
-                creditCost = 3,
+                creditCost = 4,
                 aspectRatio = "3:4",
-                resolution = "1K",
+                resolution = "2K",
                 trending = true,
                 status = "PUBLISHED",
                 sortOrder = 3,
@@ -240,19 +310,19 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                 updatedAt = now - 86_400_000L * 1
             ),
             TemplateEntity(
-                id = "tpl_prism_studio",
-                name = "Prism Holo Studio",
-                description = "Atmospheric creative tech backdrop with holographic violet beams and floating glass lenses.",
-                category = "Studio",
-                previewImageUri = "res://img_hero_studio",
+                id = "tpl_ethereal_twilight",
+                name = "Golden Twilight Glow",
+                description = "Dreamy golden-hour fantasy portrait immersed in luminous particles and indigo mist.",
+                category = "Fantasy",
+                previewImageUri = "res://img_tpl_fantasy",
                 referenceImageUri = null,
-                generationType = "TEXT_TO_IMAGE",
-                prompt = "Ultra-sleek futuristic creative studio scene, deep obsidian-purple atmospheric background with glowing violet and electric blue holographic light beams, floating glassmorphic prism lenses, bokeh orbs",
-                negativePrompt = "cluttered background, low resolution, text",
+                generationType = "BOTH",
+                prompt = "Ethereal artistic golden-hour portrait surrounded by delicate floating luminous light particles and twilight purple-indigo mist, painterly cinematic lighting, dreamy luxury fantasy photography",
+                negativePrompt = "flat lighting, grainy, cropped face, watermark",
                 modelId = "model_studio_fast",
-                creditCost = 2,
-                aspectRatio = "16:9",
-                resolution = "1K",
+                creditCost = 3,
+                aspectRatio = "3:4",
+                resolution = "2K",
                 trending = false,
                 status = "PUBLISHED",
                 sortOrder = 4,
@@ -297,7 +367,7 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                     authAmountInr = 2.0,
                     autoPayEnabled = true,
                     available = true,
-                    features = "120 monthly credits|All trending templates|Standard & Fast AI models|Watermark-free exports"
+                    features = "120 monthly credits|All Cyberpunk & trending templates|Standard & Flash AI models|Watermark-free exports"
                 ),
                 SubscriptionPlanEntity(
                     id = "plan_pro_monthly",
@@ -310,7 +380,7 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                     authAmountInr = 2.0,
                     autoPayEnabled = true,
                     available = true,
-                    features = "350 monthly credits|2K & 4K Pro Editorial models|Priority generation queue|Image-to-Image studio edits"
+                    features = "350 monthly credits|2K & 4K Studio models|Priority generation queue|Image-to-Image photo uploads"
                 ),
                 SubscriptionPlanEntity(
                     id = "plan_elite_yearly",
@@ -323,7 +393,7 @@ suspend fun seedInitialCatalogIfNeeded(dao: StyleoDao) {
                     authAmountInr = 5.0,
                     autoPayEnabled = true,
                     available = true,
-                    features = "500 credits every month|Early access to new styles|4K outputs included|Dedicated support"
+                    features = "500 credits every month|Early access to new Cyberpunk styles|2K & 4K outputs included|Dedicated support"
                 )
             )
         )

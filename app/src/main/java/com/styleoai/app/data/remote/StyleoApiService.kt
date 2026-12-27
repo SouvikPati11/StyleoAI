@@ -15,6 +15,7 @@ import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.POST
+import retrofit2.http.PUT
 import retrofit2.http.Path
 import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
@@ -38,11 +39,12 @@ data class GenerationRequestDto(
     val idempotencyKey: String,
     val generationType: String,
     val templateId: String? = null,
+    val templateCategory: String? = null,
     val userPrompt: String = "",
     val userInstruction: String = "",
     val requestedModelId: String? = null,
     val aspectRatio: String = "3:4",
-    val resolution: String = "1K",
+    val resolution: String = "2K",
     val inputImageBase64: String? = null,
     val inputImageMimeType: String? = null,
     val inputImageStoragePath: String? = null
@@ -100,8 +102,8 @@ data class TemplateDto(
     val id: String,
     val name: String,
     val description: String = "",
-    val category: String = "Editorial",
-    val previewImageUri: String = "res://img_tpl_editorial",
+    val category: String = "Cyberpunk",
+    val previewImageUri: String = "res://img_tpl_cyberpunk",
     val referenceImageUri: String? = null,
     val generationType: String = "BOTH",
     val prompt: String = "",
@@ -109,12 +111,68 @@ data class TemplateDto(
     val modelId: String = "model_studio_fast",
     val creditCost: Int = 3,
     val aspectRatio: String = "3:4",
-    val resolution: String = "1K",
+    val resolution: String = "2K",
     val trending: Boolean = false,
     val status: String = "PUBLISHED",
     val sortOrder: Int = 100,
     val version: Int = 1,
     val usageCount: Int = 0
+)
+
+data class CategoryDto(
+    val id: String,
+    val name: String,
+    val slug: String,
+    val description: String = "",
+    val sortOrder: Int = 10,
+    val active: Boolean = true,
+    val templateCount: Int = 0
+)
+
+data class CategoriesListResponseDto(
+    val categories: List<CategoryDto> = emptyList()
+)
+
+data class AdminCategorySaveDto(
+    val name: String,
+    val description: String = "",
+    val sortOrder: Int = 10,
+    val active: Boolean = true
+)
+
+data class AdminCategorySaveResponseDto(
+    val ok: Boolean = false,
+    val id: String? = null,
+    val category: CategoryDto? = null
+)
+
+data class TestOrderResponseDto(
+    val orderId: String,
+    val amountPaise: Long,
+    val currency: String = "INR",
+    val keyId: String,
+    val mode: String = "TEST",
+    val isDemo: Boolean = true,
+    val credits: Int = 0,
+    val bonusCredits: Int = 0
+)
+
+data class TestPaymentVerifyRequestDto(
+    val packageId: String,
+    val orderId: String,
+    val outcome: String,
+    val razorpayPaymentId: String? = null,
+    val razorpaySignature: String? = null
+)
+
+data class TestPaymentVerifyResponseDto(
+    val ok: Boolean = false,
+    val status: String = "FAILED",
+    val mode: String = "TEST",
+    val paymentId: String? = null,
+    val signatureVerified: Boolean = false,
+    val creditsAdded: Int = 0,
+    val message: String = ""
 )
 
 data class TemplatesListResponseDto(
@@ -165,6 +223,15 @@ interface StyleoApiService {
     @POST("api/v1/payments/verify")
     suspend fun verifyPayment(@Body request: VerifyPaymentRequestDto): Response<Map<String, Any>>
 
+    @POST("api/v1/payments/test/orders")
+    suspend fun createTestCreditOrder(@Body request: CreateOrderRequestDto): Response<TestOrderResponseDto>
+
+    @POST("api/v1/payments/test/verify")
+    suspend fun verifyTestPayment(@Body request: TestPaymentVerifyRequestDto): Response<TestPaymentVerifyResponseDto>
+
+    @GET("api/v1/categories")
+    suspend fun getActiveCategories(): Response<CategoriesListResponseDto>
+
     @POST("api/v1/subscriptions/start-trial")
     suspend fun startTrial(@Body request: StartTrialRequestDto): Response<StartTrialResponseDto>
 
@@ -173,6 +240,24 @@ interface StyleoApiService {
 
     @POST("api/v1/subscriptions/{id}/cancel")
     suspend fun cancelSubscription(@Path("id") subscriptionId: String): Response<Map<String, Any>>
+
+    @GET("api/v1/admin/categories")
+    suspend fun adminGetAllCategories(): Response<CategoriesListResponseDto>
+
+    @POST("api/v1/admin/categories")
+    suspend fun adminCreateCategory(@Body request: AdminCategorySaveDto): Response<AdminCategorySaveResponseDto>
+
+    @PUT("api/v1/admin/categories/{id}")
+    suspend fun adminUpdateCategory(
+        @Path("id") categoryId: String,
+        @Body request: AdminCategorySaveDto
+    ): Response<AdminCategorySaveResponseDto>
+
+    @DELETE("api/v1/admin/categories/{id}")
+    suspend fun adminDeleteCategory(
+        @Path("id") categoryId: String,
+        @Query("reassignToCategoryId") reassignToCategoryId: String? = null
+    ): Response<Map<String, Any>>
 
     @GET("api/v1/admin/templates")
     suspend fun adminGetAllTemplates(): Response<TemplatesListResponseDto>

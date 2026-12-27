@@ -73,6 +73,7 @@ class ProductionAiRepository(
                         idempotencyKey = request.jobId,
                         generationType = request.generationType.name,
                         templateId = request.templateId,
+                        templateCategory = request.templateCategory,
                         userPrompt = if (request.templateId.isNullOrBlank()) request.prompt else "",
                         userInstruction = request.userInstruction,
                         requestedModelId = request.modelId,

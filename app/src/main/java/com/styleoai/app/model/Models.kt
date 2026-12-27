@@ -149,6 +149,46 @@ data class StyleTemplate(
     val updatedAt: Long
 )
 
+data class TemplateCategory(
+    val id: String,
+    val name: String,
+    val slug: String,
+    val description: String = "",
+    val sortOrder: Int = 10,
+    val active: Boolean = true,
+    val templateCount: Int = 0,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
+enum class TestPaymentOutcome(val label: String) {
+    SUCCESS("Simulate Success"),
+    FAILURE("Simulate Failure"),
+    CANCELLED("Cancel Payment")
+}
+
+data class TestPaymentOrder(
+    val orderId: String,
+    val packageId: String,
+    val packageName: String,
+    val amountInr: Double,
+    val amountPaise: Long,
+    val currency: String,
+    val keyId: String,
+    val credits: Int,
+    val bonusCredits: Int,
+    val isBackendBacked: Boolean
+)
+
+data class TestPaymentResult(
+    val orderId: String,
+    val paymentId: String?,
+    val outcome: TestPaymentOutcome,
+    val statusMessage: String,
+    val serverVerified: Boolean,
+    val creditsAdded: Int = 0
+)
+
 data class TemplateVersionRecord(
     val id: String,
     val templateId: String,

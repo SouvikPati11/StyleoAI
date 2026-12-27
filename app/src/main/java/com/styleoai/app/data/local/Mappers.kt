@@ -60,6 +60,18 @@ fun TemplateEntity.toDomain() = StyleTemplate(
     updatedAt = updatedAt
 )
 
+fun CategoryEntity.toDomain(templateCount: Int = 0) = TemplateCategory(
+    id = id,
+    name = name,
+    slug = slug,
+    description = description,
+    sortOrder = sortOrder,
+    active = active,
+    templateCount = templateCount,
+    createdAt = createdAt,
+    updatedAt = updatedAt
+)
+
 fun TemplateVersionEntity.toDomain() = TemplateVersionRecord(
     id = id,
     templateId = templateId,

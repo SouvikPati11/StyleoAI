@@ -288,14 +288,14 @@ class TemplateWorkflowTest {
     }
 
     @Test
-    fun `viewmodel defaults template opening to image to image for both and i2i templates`() {
+    fun `viewmodel always opens templates in image to image photo upload mode`() {
         val vm = StyleoViewModel(ApplicationProvider.getApplicationContext())
         val baseTpl = StyleTemplate(
             id = "tpl_test_1",
             name = "Test",
             description = "Desc",
-            category = "Portrait",
-            previewImageUri = "res://img_tpl_editorial",
+            category = "Cyberpunk",
+            previewImageUri = "res://img_tpl_cyberpunk",
             referenceImageUri = null,
             generationType = GenerationType.BOTH,
             prompt = "Prompt",
@@ -303,7 +303,7 @@ class TemplateWorkflowTest {
             modelId = "model_studio_fast",
             creditCost = 3,
             aspectRatio = "3:4",
-            resolution = "1K",
+            resolution = "2K",
             trending = true,
             status = TemplateStatus.PUBLISHED,
             sortOrder = 1,
@@ -315,9 +315,178 @@ class TemplateWorkflowTest {
         vm.openGeneratorWithTemplate(baseTpl)
         assertEquals(GenerationType.IMAGE_TO_IMAGE, vm.generatorDraft.value.mode)
         assertEquals("tpl_test_1", vm.generatorDraft.value.selectedTemplateId)
+        assertEquals("2K", vm.generatorDraft.value.resolution)
+        assertEquals("", vm.generatorDraft.value.userInstruction)
 
         vm.openGeneratorWithTemplate(baseTpl.copy(generationType = GenerationType.TEXT_TO_IMAGE))
-        assertEquals(GenerationType.TEXT_TO_IMAGE, vm.generatorDraft.value.mode)
+        assertEquals(GenerationType.IMAGE_TO_IMAGE, vm.generatorDraft.value.mode)
+    }
+
+    @Test
+    fun `seeded catalog removes Styleo Pro Editorial and applies Cyberpunk Both 3_4 2K defaults`() = runBlocking {
+        val models = repo.observeModels().first()
+        assertFalse("model_studio_pro must be removed", models.any { it.id == "model_studio_pro" })
+        assertFalse("Styleo Pro Editorial must be removed", models.any { it.displayName.contains("Pro Editorial", ignoreCase = true) })
+
+        val templates = repo.observeAllTemplates().first()
+        assertTrue(templates.isNotEmpty())
+        assertTrue(templates.none { it.modelId == "model_studio_pro" })
+
+        val cyberpunkTpl = templates.firstOrNull { it.id == "tpl_cyberpunk_neon" }
+        assertNotNull(cyberpunkTpl)
+        assertEquals("Cyberpunk", cyberpunkTpl!!.category)
+        assertEquals(GenerationType.BOTH, cyberpunkTpl.generationType)
+        assertEquals("3:4", cyberpunkTpl.aspectRatio)
+        assertEquals("2K", cyberpunkTpl.resolution)
+    }
+
+    @Test
+    fun `template i2i forwards templateCategory to ai repository`() = runBlocking {
+        val saved = repo.adminSaveTemplate(
+            adminUid = "admin_1",
+            existingId = null,
+            name = "Cyberpunk Alley",
+            description = "Neon rain look",
+            category = "Cyberpunk",
+            previewImageUri = "res://img_tpl_cyberpunk",
+            referenceImageUri = null,
+            generationType = GenerationType.BOTH,
+            prompt = "Cyberpunk neon alley portrait",
+            negativePrompt = "blurry",
+            modelId = "model_studio_fast",
+            creditCost = 3,
+            aspectRatio = "3:4",
+            resolution = "2K",
+            trending = true,
+            status = TemplateStatus.PUBLISHED,
+            sortOrder = 1
+        ).getOrThrow()
+
+        val jobId = repo.submitGenerationJob(
+            uid = "user_std_1",
+            generationType = GenerationType.IMAGE_TO_IMAGE,
+            templateId = saved.id,
+            userPrompt = "",
+            userInstruction = "",
+            inputImageUri = "content://media/picker/photo.jpg",
+            requestedModelId = null,
+            aspectRatio = "3:4",
+            resolution = "2K"
+        ).getOrThrow()
+
+        repo.processQueuedJob(jobId)
+        assertEquals("Cyberpunk", fakeAi.lastRequest?.templateCategory)
+        assertEquals("3:4", fakeAi.lastRequest?.aspectRatio)
+        assertEquals("2K", fakeAi.lastRequest?.resolution)
+    }
+
+    @Test
+    fun `admin category crud rename duplicate check move and safe delete with reassignment`() = runBlocking {
+        val created = repo.adminCreateCategory(
+            adminUid = "admin_1",
+            name = "Neon Future",
+            description = "Futuristic styles",
+            sortOrder = 5,
+            active = true
+        ).getOrThrow()
+
+        val duplicate = repo.adminCreateCategory(
+            adminUid = "admin_1",
+            name = "neon future",
+            description = "Duplicate",
+            sortOrder = 6,
+            active = true
+        )
+        assertTrue("Duplicate category slug must be rejected", duplicate.isFailure)
+
+        val tpl = repo.adminSaveTemplate(
+            adminUid = "admin_1",
+            existingId = null,
+            name = "Chrome Portrait",
+            description = "Metallic glow",
+            category = created.name,
+            previewImageUri = "res://img_tpl_cyberpunk",
+            referenceImageUri = null,
+            generationType = GenerationType.BOTH,
+            prompt = "Metallic chrome futuristic portrait",
+            negativePrompt = "",
+            modelId = "model_studio_fast",
+            creditCost = 3,
+            aspectRatio = "3:4",
+            resolution = "2K",
+            trending = false,
+            status = TemplateStatus.PUBLISHED,
+            sortOrder = 5
+        ).getOrThrow()
+
+        val renamed = repo.adminUpdateCategory(
+            adminUid = "admin_1",
+            categoryId = created.id,
+            name = "Chrome SciFi",
+            description = "Updated description",
+            sortOrder = 5,
+            active = true
+        ).getOrThrow()
+        assertEquals("Chrome SciFi", repo.observeAllTemplates().first().first { it.id == tpl.id }.category)
+
+        val unsafeDelete = repo.adminDeleteCategory("admin_1", renamed.id, reassignToCategoryId = null)
+        assertTrue("Deleting non-empty category without reassignment must fail", unsafeDelete.isFailure)
+
+        val cyberpunkCat = repo.observeAllCategories().first().first { it.slug == "cyberpunk" }
+        val safeDelete = repo.adminDeleteCategory("admin_1", renamed.id, reassignToCategoryId = cyberpunkCat.id)
+        assertTrue("Deleting category with reassignment should succeed", safeDelete.isSuccess)
+        assertEquals("Cyberpunk", repo.observeAllTemplates().first().first { it.id == tpl.id }.category)
+    }
+
+    @Test
+    fun `razorpay test mode checkout handles success idempotency failure and cancel safely`() = runBlocking {
+        val pkgId = "pkg_test_pack"
+        db.dao().upsertPackage(
+            CreditPackageEntity(
+                id = pkgId,
+                name = "Starter Test Pack",
+                credits = 50,
+                bonusCredits = 10,
+                priceInr = 99.0,
+                popular = false,
+                available = true
+            )
+        )
+        val initialCredits = repo.observeWallet("user_std_1").first()!!.availableCredits
+
+        // Default repository must refuse unverified local crediting when backend is unconfigured and sandbox mode is off
+        assertTrue(
+            "Default repo must reject local test order when ENABLE_SANDBOX_MODE is false and backend is unconfigured",
+            repo.createTestCreditOrder("user_std_1", pkgId).isFailure
+        )
+
+        val testModeRepo = StyleoRepository(
+            context = context,
+            db = db,
+            sessionStore = SessionStore(context),
+            aiRepository = fakeAi,
+            allowLocalTestPayments = true
+        )
+
+        val orderFail = testModeRepo.createTestCreditOrder("user_std_1", pkgId).getOrThrow()
+        val resFail = testModeRepo.completeTestCreditOrder("user_std_1", orderFail, TestPaymentOutcome.FAILURE).getOrThrow()
+        assertEquals(0, resFail.creditsAdded)
+        assertEquals(initialCredits, testModeRepo.observeWallet("user_std_1").first()!!.availableCredits)
+
+        val orderCancel = testModeRepo.createTestCreditOrder("user_std_1", pkgId).getOrThrow()
+        val resCancel = testModeRepo.completeTestCreditOrder("user_std_1", orderCancel, TestPaymentOutcome.CANCELLED).getOrThrow()
+        assertEquals(0, resCancel.creditsAdded)
+        assertEquals(initialCredits, testModeRepo.observeWallet("user_std_1").first()!!.availableCredits)
+
+        val orderSuccess = testModeRepo.createTestCreditOrder("user_std_1", pkgId).getOrThrow()
+        val resSuccess = testModeRepo.completeTestCreditOrder("user_std_1", orderSuccess, TestPaymentOutcome.SUCCESS).getOrThrow()
+        assertEquals(60, resSuccess.creditsAdded)
+        assertEquals(initialCredits + 60, testModeRepo.observeWallet("user_std_1").first()!!.availableCredits)
+
+        // Idempotency: replaying the same order must not double-credit
+        val replay = testModeRepo.completeTestCreditOrder("user_std_1", orderSuccess, TestPaymentOutcome.SUCCESS).getOrThrow()
+        assertEquals(0, replay.creditsAdded)
+        assertEquals(initialCredits + 60, testModeRepo.observeWallet("user_std_1").first()!!.availableCredits)
     }
 
     @Test

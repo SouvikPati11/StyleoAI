@@ -128,19 +128,159 @@ const templateSchema = z.object({
   id: z.string().optional(),
   name: z.string().min(2).max(80),
   description: z.string().max(400).default(''),
-  category: z.string().min(2).max(40),
+  category: z.string().min(2).max(40).default('Cyberpunk'),
   previewImageUri: z.string().min(1),
   referenceImageUri: z.string().nullable().optional(),
-  generationType: z.enum(['TEXT_TO_IMAGE', 'IMAGE_TO_IMAGE', 'BOTH']),
+  generationType: z.enum(['TEXT_TO_IMAGE', 'IMAGE_TO_IMAGE', 'BOTH']).default('BOTH'),
   prompt: z.string().min(5).max(2000),
   negativePrompt: z.string().max(800).default(''),
-  modelId: z.string().min(2),
+  modelId: z.string().min(2).default('model_studio_fast'),
   creditCost: z.number().int().min(1).max(500),
-  aspectRatio: z.string().min(3).max(10),
-  resolution: z.string().min(2).max(10),
+  aspectRatio: z.string().min(3).max(10).default('3:4'),
+  resolution: z.string().min(2).max(10).default('2K'),
   trending: z.boolean().default(false),
   status: z.enum(['DRAFT', 'PUBLISHED', 'UNPUBLISHED', 'ARCHIVED', 'HIDDEN']).default('DRAFT'),
   sortOrder: z.number().int().min(0).max(10000).default(100),
+});
+
+// 3b. Template Category Management CRUD (Admin-only via requireAuth + requireAdmin)
+function slugifyCategory(name: string): string {
+  return name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'category';
+}
+
+const categorySchema = z.object({
+  name: z.string().trim().min(2).max(40),
+  description: z.string().trim().max(200).default(''),
+  sortOrder: z.number().int().min(0).max(9999).default(10),
+  active: z.boolean().default(true),
+});
+
+adminRouter.get('/categories', async (_req: AuthedRequest, res: Response) => {
+  const [catsSnap, tplSnap] = await Promise.all([
+    db.collection('categories').orderBy('sortOrder', 'asc').limit(200).get(),
+    db.collection('templates').select('category').get(),
+  ]);
+  const counts = new Map<string, number>();
+  tplSnap.docs.forEach((d) => {
+    const key = String(d.data().category || '').trim().toLowerCase();
+    if (key) counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  const categories = catsSnap.docs.map((d) => {
+    const data = d.data();
+    const key = String(data.name || '').trim().toLowerCase();
+    return { id: d.id, ...data, templateCount: counts.get(key) || 0 };
+  });
+  return res.json({ categories });
+});
+
+adminRouter.post('/categories', async (req: AuthedRequest, res: Response) => {
+  const parsed = categorySchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid category payload.' });
+  const slug = slugifyCategory(parsed.data.name);
+  const dup = await db.collection('categories').where('slug', '==', slug).limit(1).get();
+  if (!dup.empty) {
+    return res.status(409).json({ error: `A category named "${parsed.data.name}" already exists.` });
+  }
+  const id = `cat_${slug.replace(/-/g, '_')}_${crypto.randomBytes(2).toString('hex')}`;
+  const doc = {
+    id,
+    name: parsed.data.name,
+    slug,
+    description: parsed.data.description,
+    sortOrder: parsed.data.sortOrder,
+    active: parsed.data.active,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  await db.doc(`categories/${id}`).set(doc);
+  await logAudit(req.user!.uid, 'CREATE_CATEGORY', 'categories', id, 'none', `${parsed.data.name} (active=${parsed.data.active})`);
+  return res.status(201).json({ ok: true, id, category: { ...doc, templateCount: 0 } });
+});
+
+adminRouter.put('/categories/:id', async (req: AuthedRequest, res: Response) => {
+  const parsed = categorySchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid category payload.' });
+  const id = String(req.params.id);
+  const ref = db.doc(`categories/${id}`);
+  const existing = await ref.get();
+  if (!existing.exists) return res.status(404).json({ error: 'Category not found.' });
+  const prevName = String(existing.data()?.name || '');
+  const slug = slugifyCategory(parsed.data.name);
+  const dup = await db.collection('categories').where('slug', '==', slug).limit(2).get();
+  if (dup.docs.some((d) => d.id !== id)) {
+    return res.status(409).json({ error: `Another category already uses "${parsed.data.name}".` });
+  }
+
+  const batch = db.batch();
+  batch.set(
+    ref,
+    {
+      name: parsed.data.name,
+      slug,
+      description: parsed.data.description,
+      sortOrder: parsed.data.sortOrder,
+      active: parsed.data.active,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+  if (prevName && prevName !== parsed.data.name) {
+    const affected = await db.collection('templates').where('category', '==', prevName).get();
+    affected.docs.forEach((doc) => {
+      batch.update(doc.ref, { category: parsed.data.name, updatedAt: serverTimestamp() });
+    });
+  }
+  await batch.commit();
+  await logAudit(req.user!.uid, 'UPDATE_CATEGORY', 'categories', id, prevName, `${parsed.data.name} (active=${parsed.data.active})`);
+  return res.json({
+    ok: true,
+    id,
+    category: { id, name: parsed.data.name, slug, description: parsed.data.description, sortOrder: parsed.data.sortOrder, active: parsed.data.active },
+  });
+});
+
+adminRouter.delete('/categories/:id', async (req: AuthedRequest, res: Response) => {
+  const id = String(req.params.id);
+  const reassignToId = typeof req.query.reassignToCategoryId === 'string' ? req.query.reassignToCategoryId.trim() : '';
+  const ref = db.doc(`categories/${id}`);
+  const snap = await ref.get();
+  if (!snap.exists) return res.status(404).json({ error: 'Category not found.' });
+  const catName = String(snap.data()?.name || '');
+
+  const affected = await db.collection('templates').where('category', '==', catName).get();
+  if (affected.size > 0 && !reassignToId) {
+    return res.status(409).json({
+      error: `Cannot delete "${catName}" because ${affected.size} template(s) are assigned. Provide reassignToCategoryId to move them safely.`,
+    });
+  }
+
+  let targetName = '';
+  if (reassignToId) {
+    if (reassignToId === id) {
+      return res.status(400).json({ error: 'Cannot reassign templates to the category being deleted.' });
+    }
+    const targetSnap = await db.doc(`categories/${reassignToId}`).get();
+    if (!targetSnap.exists) return res.status(404).json({ error: 'Reassignment target category not found.' });
+    targetName = String(targetSnap.data()?.name || '');
+  }
+
+  const batch = db.batch();
+  if (affected.size > 0 && targetName) {
+    affected.docs.forEach((doc) => {
+      batch.update(doc.ref, { category: targetName, updatedAt: serverTimestamp() });
+    });
+  }
+  batch.delete(ref);
+  await batch.commit();
+  await logAudit(
+    req.user!.uid,
+    'DELETE_CATEGORY',
+    'categories',
+    id,
+    `${catName} (${affected.size} templates)`,
+    targetName ? `DELETED -> reassigned to ${targetName}` : 'DELETED'
+  );
+  return res.json({ ok: true, reassignedCount: affected.size });
 });
 
 adminRouter.get('/templates', async (_req: AuthedRequest, res: Response) => {

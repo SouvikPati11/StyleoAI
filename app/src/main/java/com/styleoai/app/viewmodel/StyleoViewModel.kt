@@ -29,13 +29,13 @@ data class AuthFlowState(
 )
 
 data class GeneratorDraft(
-    val mode: GenerationType = GenerationType.TEXT_TO_IMAGE,
+    val mode: GenerationType = GenerationType.IMAGE_TO_IMAGE,
     val selectedTemplateId: String? = null,
     val prompt: String = "",
     val userInstruction: String = "",
     val inputImageUri: String? = null,
     val aspectRatio: String = AspectRatioOption.PORTRAIT_3_4.code,
-    val resolution: String = OutputResolution.HD_1K.code,
+    val resolution: String = OutputResolution.UHD_2K.code,
     val selectedModelId: String? = null,
     val isSubmitting: Boolean = false,
     val error: String? = null
@@ -84,6 +84,9 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val publishedTemplates: StateFlow<List<StyleTemplate>> = repository.observePublishedTemplates()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeCategories: StateFlow<List<TemplateCategory>> = repository.observeActiveCategories()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val favoriteIds: StateFlow<Set<String>> = activeUid.flatMapLatest { uid ->
@@ -169,8 +172,24 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val allTemplates: StateFlow<List<StyleTemplate>> = repository.observeAllTemplates()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val allCategories: StateFlow<List<TemplateCategory>> = repository.observeAllCategories()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val allJobs: StateFlow<List<GenerationJob>> = repository.observeAllJobs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Razorpay Test Mode Checkout State
+    private val _activeTestOrder = MutableStateFlow<TestPaymentOrder?>(null)
+    val activeTestOrder: StateFlow<TestPaymentOrder?> = _activeTestOrder.asStateFlow()
+    private val _isProcessingTestPayment = MutableStateFlow(false)
+    val isProcessingTestPayment: StateFlow<Boolean> = _isProcessingTestPayment.asStateFlow()
+    private val _lastTestPaymentResult = MutableStateFlow<TestPaymentResult?>(null)
+    val lastTestPaymentResult: StateFlow<TestPaymentResult?> = _lastTestPaymentResult.asStateFlow()
+
+    // Admin Category Status State
+    private val _categoryBusy = MutableStateFlow(false)
+    val categoryBusy: StateFlow<Boolean> = _categoryBusy.asStateFlow()
+    private val _categoryError = MutableStateFlow<String?>(null)
+    val categoryError: StateFlow<String?> = _categoryError.asStateFlow()
     val allSubscriptions: StateFlow<List<UserSubscription>> = repository.observeAllSubscriptions()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val allPayments: StateFlow<List<PaymentRecord>> = repository.observeAllPayments()
@@ -219,8 +238,10 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
                 repository.syncAuthenticatedFirebaseSession().onSuccess { profile ->
                     if (profile.role == UserRole.ADMIN) {
                         repository.syncAllTemplatesForAdmin()
+                        repository.syncCategoriesFromBackend(isAdmin = true)
                     } else {
                         repository.syncPublishedTemplatesFromBackend()
+                        repository.syncCategoriesFromBackend(isAdmin = false)
                     }
                 }
                 FirebaseBootstrap.fetchAndSyncFcmToken(getApplication())
@@ -251,8 +272,10 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
                                 launch {
                                     if (profile.role == UserRole.ADMIN) {
                                         repository.syncAllTemplatesForAdmin()
+                                        repository.syncCategoriesFromBackend(isAdmin = true)
                                     } else {
                                         repository.syncPublishedTemplatesFromBackend()
+                                        repository.syncCategoriesFromBackend(isAdmin = false)
                                     }
                                     FirebaseBootstrap.fetchAndSyncFcmToken(getApplication())
                                 }
@@ -375,13 +398,46 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun buyCreditPackage(packageId: String) {
+    fun startTestCreditCheckout(packageId: String) {
         val uid = activeUid.value ?: return
+        if (_isProcessingTestPayment.value) return
         viewModelScope.launch {
-            repository.purchaseCreditPackage(uid, packageId)
-                .onSuccess { showToast(if (BuildConfig.ENABLE_SANDBOX_MODE) "Credits added (debug sandbox checkout)." else "Credits added to your wallet.") }
-                .onFailure { showToast(it.message ?: "Checkout failed.") }
+            _isProcessingTestPayment.value = true
+            _lastTestPaymentResult.value = null
+            repository.createTestCreditOrder(uid, packageId)
+                .onSuccess { order -> _activeTestOrder.value = order }
+                .onFailure { showToast(it.message ?: "Unable to start Test Mode checkout.") }
+            _isProcessingTestPayment.value = false
         }
+    }
+
+    fun resolveTestCreditCheckout(outcome: TestPaymentOutcome) {
+        val uid = activeUid.value ?: return
+        val order = _activeTestOrder.value ?: return
+        if (_isProcessingTestPayment.value) return
+        viewModelScope.launch {
+            _isProcessingTestPayment.value = true
+            repository.completeTestCreditOrder(uid, order, outcome)
+                .onSuccess { result ->
+                    _activeTestOrder.value = null
+                    _lastTestPaymentResult.value = result
+                    showToast(result.statusMessage)
+                }
+                .onFailure { e ->
+                    showToast(e.message ?: "Test payment verification failed.")
+                }
+            _isProcessingTestPayment.value = false
+        }
+    }
+
+    fun dismissTestPaymentDialog() {
+        if (!_isProcessingTestPayment.value) {
+            _activeTestOrder.value = null
+        }
+    }
+
+    fun clearLastTestPaymentResult() {
+        _lastTestPaymentResult.value = null
     }
 
     fun toggleFavorite(templateId: String) {
@@ -408,25 +464,24 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             if (currentUser.value?.role == UserRole.ADMIN) {
                 repository.syncAllTemplatesForAdmin()
+                repository.syncCategoriesFromBackend(isAdmin = true)
             } else {
                 repository.syncPublishedTemplatesFromBackend()
+                repository.syncCategoriesFromBackend(isAdmin = false)
             }
         }
     }
 
     fun openGeneratorWithTemplate(template: StyleTemplate) {
-        val mode = when (template.generationType) {
-            GenerationType.IMAGE_TO_IMAGE, GenerationType.BOTH -> GenerationType.IMAGE_TO_IMAGE
-            GenerationType.TEXT_TO_IMAGE -> GenerationType.TEXT_TO_IMAGE
-        }
+        // Template generation uses Photo Upload only (Prompt Only & Optional Refinement removed)
         _generatorDraft.value = GeneratorDraft(
-            mode = mode,
+            mode = GenerationType.IMAGE_TO_IMAGE,
             selectedTemplateId = template.id,
             prompt = "",
             userInstruction = "",
             inputImageUri = null,
-            aspectRatio = template.aspectRatio,
-            resolution = template.resolution,
+            aspectRatio = template.aspectRatio.ifBlank { AspectRatioOption.PORTRAIT_3_4.code },
+            resolution = template.resolution.ifBlank { OutputResolution.UHD_2K.code },
             selectedModelId = template.modelId
         )
     }
@@ -544,6 +599,71 @@ class StyleoViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             repository.adminDeleteTemplate(adminUid, templateId)
             showToast("Template deleted.")
+        }
+    }
+
+    fun clearCategoryError() { _categoryError.value = null }
+
+    fun adminCreateCategory(name: String, description: String, sortOrder: Int, active: Boolean, onDone: () -> Unit) {
+        val adminUid = currentUser.value?.takeIf { it.role == UserRole.ADMIN }?.uid ?: return
+        viewModelScope.launch {
+            _categoryBusy.value = true
+            _categoryError.value = null
+            repository.adminCreateCategory(adminUid, name, description, sortOrder, active)
+                .onSuccess {
+                    showToast("Category \"${it.name}\" created.")
+                    onDone()
+                }
+                .onFailure {
+                    _categoryError.value = it.message ?: "Failed to create category."
+                }
+            _categoryBusy.value = false
+        }
+    }
+
+    fun adminUpdateCategory(categoryId: String, name: String, description: String, sortOrder: Int, active: Boolean, onDone: () -> Unit) {
+        val adminUid = currentUser.value?.takeIf { it.role == UserRole.ADMIN }?.uid ?: return
+        viewModelScope.launch {
+            _categoryBusy.value = true
+            _categoryError.value = null
+            repository.adminUpdateCategory(adminUid, categoryId, name, description, sortOrder, active)
+                .onSuccess {
+                    showToast("Category \"${it.name}\" updated.")
+                    onDone()
+                }
+                .onFailure {
+                    _categoryError.value = it.message ?: "Failed to update category."
+                }
+            _categoryBusy.value = false
+        }
+    }
+
+    fun adminDeleteCategory(categoryId: String, reassignToCategoryId: String?, onDone: () -> Unit) {
+        val adminUid = currentUser.value?.takeIf { it.role == UserRole.ADMIN }?.uid ?: return
+        viewModelScope.launch {
+            _categoryBusy.value = true
+            _categoryError.value = null
+            repository.adminDeleteCategory(adminUid, categoryId, reassignToCategoryId)
+                .onSuccess {
+                    showToast("Category deleted safely.")
+                    onDone()
+                }
+                .onFailure {
+                    _categoryError.value = it.message ?: "Failed to delete category."
+                }
+            _categoryBusy.value = false
+        }
+    }
+
+    fun adminMoveTemplateToCategory(templateId: String, targetCategoryId: String) {
+        val adminUid = currentUser.value?.takeIf { it.role == UserRole.ADMIN }?.uid ?: return
+        viewModelScope.launch {
+            _categoryBusy.value = true
+            _categoryError.value = null
+            repository.adminMoveTemplateToCategory(adminUid, templateId, targetCategoryId)
+                .onSuccess { showToast("Template moved to new category.") }
+                .onFailure { _categoryError.value = it.message ?: "Failed to move template." }
+            _categoryBusy.value = false
         }
     }
 

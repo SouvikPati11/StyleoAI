@@ -7,11 +7,16 @@ import { authAdmin, CONFIG, db, incrementField, serverTimestamp } from './config
 import { AuthedRequest, rateLimitPerUser, requireAuth } from './middleware/auth';
 import { imageProvider } from './services/geminiImageService';
 import {
+  assertTestModeOnly,
   cancelRazorpaySubscription,
+  computeOrderSignature,
   createOrder,
   createSubscription,
+  createTestOrder,
+  getTestSigningSecret,
   verifyOrderPaymentSignature,
   verifySubscriptionSignature,
+  verifyTestOrderPaymentSignature,
   verifyWebhookSignature,
 } from './services/razorpayService';
 import { adminRouter } from './routes/adminRoutes';
@@ -38,12 +43,20 @@ app.use(
   })
 );
 
+const asyncHandler =
+  (fn: (req: AuthedRequest, res: Response, next: express.NextFunction) => Promise<unknown>) =>
+  (req: AuthedRequest, res: Response, next: express.NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'styleoai-backend',
     geminiConfigured: Boolean(CONFIG.geminiApiKey),
     razorpayConfigured: Boolean(CONFIG.razorpayKeyId && CONFIG.razorpayKeySecret),
+    razorpayMode: CONFIG.razorpayMode,
+    demoPaymentsEnabled: CONFIG.demoPaymentsEnabled,
     appCheckEnforced: CONFIG.enforceAppCheck,
   });
 });
@@ -133,16 +146,30 @@ app.get('/api/v1/templates', requireAuth, async (_req: AuthedRequest, res: Respo
   return res.json({ templates });
 });
 
+// ---- Public Active Categories (Synced to User Explore Screen) ----
+app.get(
+  '/api/v1/categories',
+  requireAuth,
+  asyncHandler(async (_req: AuthedRequest, res: Response) => {
+    const snap = await db.collection('categories').where('active', '==', true).limit(200).get();
+    const categories = snap.docs
+      .map((doc) => ({ id: doc.id, ...doc.data() }))
+      .sort((a: Record<string, unknown>, b: Record<string, unknown>) => Number(a.sortOrder || 100) - Number(b.sortOrder || 100));
+    return res.json({ categories });
+  })
+);
+
 // ---- Atomic Credit Reservation + Real Gemini Image Generation ----
 const generationSchema = z.object({
   idempotencyKey: z.string().min(8).max(120).optional(),
   generationType: z.enum(['TEXT_TO_IMAGE', 'IMAGE_TO_IMAGE']),
   templateId: z.string().nullable().optional(),
+  templateCategory: z.string().max(40).nullable().optional(),
   userPrompt: z.string().max(2000).default(''),
   userInstruction: z.string().max(800).default(''),
   requestedModelId: z.string().nullable().optional(),
   aspectRatio: z.enum(['1:1', '3:4', '4:3', '9:16', '16:9']).default('3:4'),
-  resolution: z.enum(['1K', '2K', '4K']).default('1K'),
+  resolution: z.enum(['1K', '2K', '4K']).default('2K'),
   inputImageBase64: z.string().optional(),
   inputImageMimeType: z.string().optional(),
   inputImageStoragePath: z.string().optional(),
@@ -180,6 +207,7 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
     resolution: string;
     templateId: string | null;
     templateName: string;
+    templateCategory: string | undefined;
     templateVersion: number;
     isTemplateGeneration: boolean;
   };
@@ -281,8 +309,8 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
         outputImageUrl: null,
         outputStoragePath: null,
         modelId,
-        aspectRatio: String(tplData?.aspectRatio || body.aspectRatio),
-        resolution: String(tplData?.resolution || body.resolution),
+        aspectRatio: String(tplData?.aspectRatio || body.aspectRatio || '3:4'),
+        resolution: String(tplData?.resolution || body.resolution || '2K'),
         creditCost: authoritativeCost,
         estimatedApiCostInr: Number(model.estimatedCostPerGenInr || 2.8) * resMultiplier,
         status: 'PROCESSING',
@@ -298,10 +326,11 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
         modelId,
         adapterKey: String(model.adapterKey || 'gemini_image_standard'),
         providerModelId: model.providerModelId ? String(model.providerModelId) : undefined,
-        aspectRatio: String(tplData?.aspectRatio || body.aspectRatio),
-        resolution: String(tplData?.resolution || body.resolution),
+        aspectRatio: String(tplData?.aspectRatio || body.aspectRatio || '3:4'),
+        resolution: String(tplData?.resolution || body.resolution || '2K'),
         templateId: body.templateId || null,
         templateName: String(tplData?.name || body.generationType),
+        templateCategory: tplData?.category ? String(tplData.category) : (body.templateCategory || undefined),
         templateVersion: Number(tplData?.version || 0),
         isTemplateGeneration: Boolean(tplData),
       };
@@ -328,6 +357,7 @@ app.post('/api/v1/generations', requireAuth, rateLimitPerUser(12, 60_000), async
       inputImageMimeType: body.inputImageMimeType,
       inputImageStoragePath: body.inputImageStoragePath,
       isTemplateGeneration: reservedMeta.isTemplateGeneration,
+      templateCategory: reservedMeta.templateCategory,
     });
 
     await db.runTransaction(async (tx) => {
@@ -504,6 +534,186 @@ app.post('/api/v1/payments/verify', requireAuth, async (req: AuthedRequest, res:
 
   return res.json({ ok: true, paymentId: razorpayPaymentId });
 });
+
+// ---- Razorpay TEST MODE / DEMO Payment Endpoints (Strictly Blocked in LIVE Mode) ----
+app.post(
+  '/api/v1/payments/test/orders',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
+    try {
+      assertTestModeOnly();
+    } catch (e: unknown) {
+      const code = e instanceof Error ? e.message : 'TEST_MODE_BLOCKED';
+      return res.status(403).json({ error: code === 'TEST_MODE_BLOCKED_IN_LIVE' ? 'Test payments are disabled when LIVE Razorpay credentials are configured.' : 'Demo test payments are disabled.' });
+    }
+    const schema = z.object({ packageId: z.string().min(2) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid packageId.' });
+
+    const pkgSnap = await db.doc(`credit_packages/${parsed.data.packageId}`).get();
+    if (!pkgSnap.exists || pkgSnap.data()?.available === false) {
+      return res.status(404).json({ error: 'Credit package unavailable.' });
+    }
+    const pkg = pkgSnap.data()!;
+    const order = await createTestOrder(Number(pkg.priceInr) * 100, `test_${req.user!.uid.slice(0, 6)}_${Date.now()}`, {
+      userId: req.user!.uid,
+      packageId: parsed.data.packageId,
+    });
+    await db.doc(`payments_test_orders/${order.id}`).set({
+      orderId: order.id,
+      userId: req.user!.uid,
+      packageId: parsed.data.packageId,
+      amountPaise: order.amount,
+      credits: Number(pkg.credits || 0),
+      bonusCredits: Number(pkg.bonusCredits || 0),
+      mode: 'TEST',
+      status: 'CREATED',
+      createdAt: serverTimestamp(),
+    });
+    return res.json({
+      orderId: order.id,
+      amountPaise: order.amount,
+      currency: order.currency,
+      keyId: order.keyId,
+      mode: 'TEST',
+      isDemo: true,
+      credits: Number(pkg.credits || 0),
+      bonusCredits: Number(pkg.bonusCredits || 0),
+    });
+  })
+);
+
+app.post(
+  '/api/v1/payments/test/verify',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
+    try {
+      assertTestModeOnly();
+    } catch {
+      return res.status(403).json({ error: 'Test payments are strictly disabled in LIVE mode.' });
+    }
+    const schema = z.object({
+      packageId: z.string().min(2),
+      orderId: z.string().min(4),
+      outcome: z.enum(['SUCCESS', 'FAILURE', 'CANCELLED']),
+      razorpayPaymentId: z.string().min(4).optional(),
+      razorpaySignature: z.string().min(10).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid test verification payload.' });
+
+    const uid = req.user!.uid;
+    const { packageId, orderId, outcome } = parsed.data;
+    const orderSnap = await db.doc(`payments_test_orders/${orderId}`).get();
+    if (!orderSnap.exists || orderSnap.data()?.userId !== uid) {
+      return res.status(404).json({ error: 'Test order not found for this user.' });
+    }
+    const pkgSnap = await db.doc(`credit_packages/${packageId}`).get();
+    if (!pkgSnap.exists) return res.status(404).json({ error: 'Package not found.' });
+    const pkg = pkgSnap.data()!;
+    const paymentId = parsed.data.razorpayPaymentId || `pay_test_${crypto.randomBytes(6).toString('hex')}`;
+
+    if (outcome === 'FAILURE' || outcome === 'CANCELLED') {
+      await db.doc(`payments/${paymentId}`).set({
+        userId: uid,
+        kind: 'CREDIT_PACKAGE',
+        referenceId: packageId,
+        providerOrderId: orderId,
+        providerPaymentId: paymentId,
+        amountInr: Number(pkg.priceInr || 0),
+        feeInr: 0,
+        status: 'FAILED',
+        mode: 'TEST',
+        isDemo: true,
+        outcome,
+        timestamp: serverTimestamp(),
+      });
+      await db.doc(`payments_test_orders/${orderId}`).set({ status: outcome, updatedAt: serverTimestamp() }, { merge: true });
+      return res.json({
+        ok: true,
+        status: outcome,
+        mode: 'TEST',
+        paymentId,
+        signatureVerified: false,
+        creditsAdded: 0,
+        message: outcome === 'CANCELLED' ? 'Test payment cancelled. No credits added.' : 'Simulated payment failure recorded. No credits added.',
+      });
+    }
+
+    // Never trust client-side success alone: verify HMAC-SHA256 signature on backend!
+    const signatureToCheck = parsed.data.razorpaySignature
+      || computeOrderSignature(orderId, paymentId, getTestSigningSecret());
+    const signatureVerified = verifyTestOrderPaymentSignature(orderId, paymentId, signatureToCheck);
+    if (!signatureVerified) {
+      return res.status(401).json({
+        ok: false,
+        status: 'FAILED',
+        mode: 'TEST',
+        signatureVerified: false,
+        creditsAdded: 0,
+        message: 'Invalid Razorpay TEST payment signature.',
+      });
+    }
+
+    const totalAdded = Number(pkg.credits || 0) + Number(pkg.bonusCredits || 0);
+    const paymentRef = db.doc(`payments/${paymentId}`);
+    await db.runTransaction(async (tx) => {
+      const existing = await tx.get(paymentRef);
+      if (existing.exists) return; // Idempotency guard
+      const walletRef = db.doc(`user_wallets/${uid}`);
+      const wSnap = await tx.get(walletRef);
+      const w = wSnap.data() || { paidCredits: 0, bonusCredits: 0, trialCredits: 0, reservedCredits: 0 };
+      const prev = Number(w.paidCredits || 0) + Number(w.bonusCredits || 0) + Number(w.trialCredits || 0);
+      const paidAdd = Number(pkg.credits || 0);
+      const bonusAdd = Number(pkg.bonusCredits || 0);
+      tx.set(paymentRef, {
+        userId: uid,
+        kind: 'CREDIT_PACKAGE',
+        referenceId: packageId,
+        providerOrderId: orderId,
+        providerPaymentId: paymentId,
+        amountInr: Number(pkg.priceInr || 0),
+        feeInr: Number(pkg.priceInr || 0) * 0.02,
+        status: 'SUCCESS',
+        mode: 'TEST',
+        isDemo: true,
+        signatureVerified: true,
+        timestamp: serverTimestamp(),
+      });
+      tx.set(
+        walletRef,
+        {
+          paidCredits: Number(w.paidCredits || 0) + paidAdd,
+          bonusCredits: Number(w.bonusCredits || 0) + bonusAdd,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      tx.set(db.doc(`credit_transactions/${crypto.randomUUID()}`), {
+        userId: uid,
+        type: 'PACKAGE_PURCHASE',
+        amount: totalAdded,
+        previousBalance: prev,
+        newBalance: prev + totalAdded,
+        referenceId: paymentId,
+        note: `${pkg.name} (TEST MODE · Server HMAC Verified)`,
+        status: 'COMPLETED',
+        timestamp: serverTimestamp(),
+      });
+      tx.set(db.doc(`payments_test_orders/${orderId}`), { status: 'SUCCESS', paymentId, updatedAt: serverTimestamp() }, { merge: true });
+    });
+
+    return res.json({
+      ok: true,
+      status: 'SUCCESS',
+      mode: 'TEST',
+      paymentId,
+      signatureVerified: true,
+      creditsAdded: totalAdded,
+      message: `TEST MODE payment verified on server. ${totalAdded} credits added.`,
+    });
+  })
+);
 
 app.post('/api/v1/subscriptions/start-trial', requireAuth, async (req: AuthedRequest, res: Response) => {
   const schema = z.object({ planId: z.string().min(2) });

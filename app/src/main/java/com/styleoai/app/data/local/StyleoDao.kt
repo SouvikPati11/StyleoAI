@@ -70,6 +70,39 @@ interface StyleoDao {
     @Query("DELETE FROM templates WHERE id = :id")
     suspend fun deleteTemplate(id: String)
 
+    @Query("SELECT COUNT(*) FROM templates WHERE LOWER(category) = LOWER(:categoryName)")
+    suspend fun countTemplatesInCategory(categoryName: String): Int
+
+    @Query("UPDATE templates SET category = :newCategory, updatedAt = :updatedAt WHERE LOWER(category) = LOWER(:oldCategory)")
+    suspend fun renameTemplateCategory(oldCategory: String, newCategory: String, updatedAt: Long)
+
+    @Query("UPDATE templates SET category = :newCategory, updatedAt = :updatedAt WHERE id = :templateId")
+    suspend fun updateTemplateCategory(templateId: String, newCategory: String, updatedAt: Long)
+
+    @Query("SELECT * FROM categories ORDER BY sortOrder ASC, name ASC")
+    fun observeAllCategories(): Flow<List<CategoryEntity>>
+
+    @Query("SELECT * FROM categories WHERE active = 1 ORDER BY sortOrder ASC, name ASC")
+    fun observeActiveCategories(): Flow<List<CategoryEntity>>
+
+    @Query("SELECT * FROM categories WHERE id = :id LIMIT 1")
+    suspend fun getCategory(id: String): CategoryEntity?
+
+    @Query("SELECT * FROM categories WHERE LOWER(slug) = LOWER(:slug) LIMIT 1")
+    suspend fun getCategoryBySlug(slug: String): CategoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCategory(category: CategoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCategories(categories: List<CategoryEntity>)
+
+    @Query("DELETE FROM categories WHERE id = :id")
+    suspend fun deleteCategory(id: String)
+
+    @Query("SELECT COUNT(*) FROM categories")
+    suspend fun countCategories(): Int
+
     @Query("SELECT * FROM template_versions WHERE templateId = :templateId ORDER BY version DESC")
     fun observeTemplateVersions(templateId: String): Flow<List<TemplateVersionEntity>>
 
@@ -98,6 +131,12 @@ interface StyleoDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertModels(models: List<AiModelEntity>)
+
+    @Query("DELETE FROM ai_models WHERE id = :id")
+    suspend fun deleteModelById(id: String)
+
+    @Query("UPDATE templates SET modelId = :newModelId WHERE modelId = :oldModelId")
+    suspend fun reassignTemplateModels(oldModelId: String, newModelId: String)
 
     // Generations
     @Query("SELECT * FROM generation_jobs WHERE userId = :userId ORDER BY createdAt DESC")

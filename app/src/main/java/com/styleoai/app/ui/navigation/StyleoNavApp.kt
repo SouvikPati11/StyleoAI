@@ -1,8 +1,10 @@
 package com.styleoai.app.ui.navigation
 
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
@@ -149,6 +151,7 @@ private fun UserShell(viewModel: StyleoViewModel) {
     val wallet by viewModel.wallet.collectAsStateWithLifecycle()
     val transactions by viewModel.userTransactions.collectAsStateWithLifecycle()
     val templates by viewModel.publishedTemplates.collectAsStateWithLifecycle()
+    val activeCategories by viewModel.activeCategories.collectAsStateWithLifecycle()
     val favorites by viewModel.favoriteIds.collectAsStateWithLifecycle()
     val jobs by viewModel.userJobs.collectAsStateWithLifecycle()
     val subscription by viewModel.userSubscription.collectAsStateWithLifecycle()
@@ -156,6 +159,9 @@ private fun UserShell(viewModel: StyleoViewModel) {
     val notifications by viewModel.userNotifications.collectAsStateWithLifecycle()
     val plans by viewModel.plans.collectAsStateWithLifecycle()
     val packages by viewModel.creditPackages.collectAsStateWithLifecycle()
+    val activeTestOrder by viewModel.activeTestOrder.collectAsStateWithLifecycle()
+    val isProcessingTestPayment by viewModel.isProcessingTestPayment.collectAsStateWithLifecycle()
+    val lastTestPaymentResult by viewModel.lastTestPaymentResult.collectAsStateWithLifecycle()
     val models by viewModel.models.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val draft by viewModel.generatorDraft.collectAsStateWithLifecycle()
@@ -164,10 +170,37 @@ private fun UserShell(viewModel: StyleoViewModel) {
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val isCheckingAdminAccess by viewModel.isCheckingAdminAccess.collectAsStateWithLifecycle()
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val tabBackStack = remember { mutableStateListOf(0) }
+    val selectedTab = tabBackStack.lastOrNull() ?: 0
+    var showExitDialog by remember { mutableStateOf(false) }
     var overlay by remember { mutableStateOf(UserOverlay.NONE) }
     var selectedTemplate by remember { mutableStateOf<StyleTemplate?>(null) }
     val activeUser = user ?: return
+
+    fun navigateToTab(index: Int) {
+        if (index == selectedTab) return
+        if (index == 0) {
+            tabBackStack.clear()
+            tabBackStack.add(0)
+        } else {
+            tabBackStack.remove(index)
+            tabBackStack.add(index)
+        }
+    }
+
+    // Proper Back navigation: nested tabs return to immediately previous screen; Home shows Stay/Exit dialog
+    BackHandler(enabled = overlay == UserOverlay.NONE && !showTrialPopup) {
+        if (tabBackStack.size > 1) {
+            tabBackStack.removeAt(tabBackStack.lastIndex)
+        } else if (selectedTab != 0) {
+            tabBackStack.clear()
+            tabBackStack.add(0)
+        } else {
+            showExitDialog = true
+        }
+    }
 
     LaunchedEffect(selectedTab) {
         if (selectedTab == 0 || selectedTab == 1) {
@@ -218,7 +251,7 @@ private fun UserShell(viewModel: StyleoViewModel) {
                         viewModel.openGeneratorMode(job.generationType)
                         viewModel.updateDraft { it.copy(prompt = job.prompt, selectedTemplateId = job.templateId) }
                         overlay = UserOverlay.NONE
-                        selectedTab = 2
+                        navigateToTab(2)
                     }
                 },
                 onDelete = viewModel::deleteJob
@@ -227,7 +260,13 @@ private fun UserShell(viewModel: StyleoViewModel) {
                 wallet = wallet,
                 packages = packages,
                 transactions = transactions,
-                onBuyPackage = viewModel::buyCreditPackage,
+                activeTestOrder = activeTestOrder,
+                isProcessingTestPayment = isProcessingTestPayment,
+                lastTestPaymentResult = lastTestPaymentResult,
+                onBuyPackage = viewModel::startTestCreditCheckout,
+                onResolveTestPayment = viewModel::resolveTestCreditCheckout,
+                onDismissTestOrder = viewModel::dismissTestPaymentDialog,
+                onClearTestResult = viewModel::clearLastTestPaymentResult,
                 onBack = { overlay = UserOverlay.NONE }
             )
             UserOverlay.SUBSCRIPTION -> SubscriptionScreen(
@@ -251,7 +290,7 @@ private fun UserShell(viewModel: StyleoViewModel) {
                             USER_TABS.forEachIndexed { idx, tab ->
                                 NavigationRailItem(
                                     selected = selectedTab == idx,
-                                    onClick = { selectedTab = idx },
+                                    onClick = { navigateToTab(idx) },
                                     icon = {
                                         Icon(
                                             if (selectedTab == idx) tab.selectedIcon else tab.unselectedIcon,
@@ -291,10 +330,10 @@ private fun UserShell(viewModel: StyleoViewModel) {
                                     settings = settings,
                                     onOpenWallet = { overlay = UserOverlay.WALLET },
                                     onOpenSubscription = { overlay = UserOverlay.SUBSCRIPTION },
-                                    onOpenExplore = { selectedTab = 1 },
+                                    onOpenExplore = { navigateToTab(1) },
                                     onOpenCreateMode = { mode ->
                                         viewModel.openGeneratorMode(mode)
-                                        selectedTab = 2
+                                        navigateToTab(2)
                                     },
                                     onOpenTemplate = { tpl ->
                                         viewModel.openGeneratorWithTemplate(tpl)
@@ -306,11 +345,12 @@ private fun UserShell(viewModel: StyleoViewModel) {
                                         viewModel.openJobResult(jobId)
                                         overlay = UserOverlay.RESULT
                                     },
-                                    onOpenProfile = { selectedTab = 4 },
+                                    onOpenProfile = { navigateToTab(4) },
                                     onMarkNotificationRead = viewModel::markNotificationRead
                                 )
                                 1 -> ExploreScreen(
                                     templates = templates,
+                                    managedCategories = activeCategories,
                                     favoriteIds = favorites,
                                     onToggleFavorite = viewModel::toggleFavorite,
                                     onOpenTemplate = { tpl ->
@@ -340,7 +380,7 @@ private fun UserShell(viewModel: StyleoViewModel) {
                                         overlay = UserOverlay.RESULT
                                     },
                                     onDeleteJob = viewModel::deleteJob,
-                                    onStartCreate = { selectedTab = 2 }
+                                    onStartCreate = { navigateToTab(2) }
                                 )
                                 else -> ProfileScreen(
                                     user = activeUser,
@@ -363,7 +403,7 @@ private fun UserShell(viewModel: StyleoViewModel) {
                         if (!useRail) {
                             CenterFabBottomBar(
                                 selectedIndex = selectedTab,
-                                onSelect = { selectedTab = it },
+                                onSelect = { navigateToTab(it) },
                                 modifier = Modifier.align(Alignment.BottomCenter)
                             )
                         }
@@ -383,6 +423,59 @@ private fun UserShell(viewModel: StyleoViewModel) {
             )
         }
     }
+
+    if (showExitDialog) {
+        ExitConfirmationDialog(
+            onStay = { showExitDialog = false },
+            onExit = {
+                showExitDialog = false
+                activity?.finish()
+            }
+        )
+    }
+}
+
+@Composable
+private fun ExitConfirmationDialog(
+    onStay: () -> Unit,
+    onExit: () -> Unit
+) {
+    val c = StyleoTheme.colors
+    AlertDialog(
+        onDismissRequest = onStay,
+        containerColor = c.cardElevated,
+        title = {
+            Text(
+                text = "Exit StyleoAI?",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                color = c.textPrimary
+            )
+        },
+        text = {
+            Text(
+                text = "Are you sure you want to close the app?",
+                style = MaterialTheme.typography.bodyMedium,
+                color = c.textSecondary
+            )
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onStay,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("exit_dialog_stay_button")
+            ) {
+                Text("Stay", color = c.primary, fontWeight = FontWeight.Bold)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onExit,
+                colors = ButtonDefaults.buttonColors(containerColor = c.error),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("exit_dialog_exit_button")
+            ) {
+                Text("Exit", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 @Composable
@@ -495,6 +588,9 @@ private fun AdminShell(viewModel: StyleoViewModel) {
     val users by viewModel.allUsers.collectAsStateWithLifecycle()
     val wallets by viewModel.allWallets.collectAsStateWithLifecycle()
     val templates by viewModel.allTemplates.collectAsStateWithLifecycle()
+    val allCategories by viewModel.allCategories.collectAsStateWithLifecycle()
+    val categoryBusy by viewModel.categoryBusy.collectAsStateWithLifecycle()
+    val categoryError by viewModel.categoryError.collectAsStateWithLifecycle()
     val models by viewModel.models.collectAsStateWithLifecycle()
     val jobs by viewModel.allJobs.collectAsStateWithLifecycle()
     val subscriptions by viewModel.allSubscriptions.collectAsStateWithLifecycle()
@@ -512,13 +608,40 @@ private fun AdminShell(viewModel: StyleoViewModel) {
     val adminFavorites by viewModel.favoriteIds.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
 
-    var selectedSection by remember { mutableStateOf(AdminSection.DASHBOARD) }
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val sectionBackStack = remember { mutableStateListOf(AdminSection.DASHBOARD) }
+    val selectedSection = sectionBackStack.lastOrNull() ?: AdminSection.DASHBOARD
+    var showExitDialog by remember { mutableStateOf(false) }
     var testTemplate by remember { mutableStateOf<StyleTemplate?>(null) }
     var showTestResult by remember { mutableStateOf(false) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val activeAdmin = adminUser ?: return
     val isBackendConfigured = remember { StyleoApiClient.isConfigured() }
+
+    fun navigateToSection(section: AdminSection) {
+        if (section == selectedSection) return
+        if (section == AdminSection.DASHBOARD) {
+            sectionBackStack.clear()
+            sectionBackStack.add(AdminSection.DASHBOARD)
+        } else {
+            sectionBackStack.remove(section)
+            sectionBackStack.add(section)
+        }
+    }
+
+    BackHandler(enabled = !showTestResult && testTemplate == null) {
+        when {
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+            sectionBackStack.size > 1 -> sectionBackStack.removeAt(sectionBackStack.lastIndex)
+            selectedSection != AdminSection.DASHBOARD -> {
+                sectionBackStack.clear()
+                sectionBackStack.add(AdminSection.DASHBOARD)
+            }
+            else -> showExitDialog = true
+        }
+    }
 
     if (showTestResult) {
         GenerationResultScreen(
@@ -553,6 +676,16 @@ private fun AdminShell(viewModel: StyleoViewModel) {
         return
     }
 
+    if (showExitDialog) {
+        ExitConfirmationDialog(
+            onStay = { showExitDialog = false },
+            onExit = {
+                showExitDialog = false
+                activity?.finish()
+            }
+        )
+    }
+
     val contentBlock: @Composable () -> Unit = {
         Crossfade(targetState = selectedSection, label = "admin_sections") { section ->
             when (section) {
@@ -566,12 +699,13 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                     recentLogs = auditLogs,
                     onSelectRange = viewModel::setReportRange,
                     onSetCustomDays = viewModel::setCustomRangeDays,
-                    onNavigateSection = { selectedSection = it },
+                    onNavigateSection = { navigateToSection(it) },
                     onLogout = viewModel::logout,
                     isBackendConfigured = isBackendConfigured
                 )
                 AdminSection.TEMPLATES -> AdminTemplatesScreen(
                     templates = templates,
+                    categories = allCategories,
                     models = models,
                     observeVersions = viewModel::observeTemplateVersions,
                     onSaveTemplate = viewModel::adminSaveTemplate,
@@ -582,6 +716,17 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                         viewModel.openGeneratorWithTemplate(tpl)
                         testTemplate = tpl
                     }
+                )
+                AdminSection.CATEGORIES -> AdminCategoriesScreen(
+                    categories = allCategories,
+                    templates = templates,
+                    isBusy = categoryBusy,
+                    errorMessage = categoryError,
+                    onClearError = viewModel::clearCategoryError,
+                    onCreateCategory = viewModel::adminCreateCategory,
+                    onUpdateCategory = viewModel::adminUpdateCategory,
+                    onDeleteCategory = viewModel::adminDeleteCategory,
+                    onMoveTemplate = viewModel::adminMoveTemplateToCategory
                 )
                 AdminSection.MODELS -> AdminModelsScreen(
                     models = models,
@@ -603,9 +748,9 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                     onSaveSettings = viewModel::adminSaveSettings,
                     onBroadcast = viewModel::adminBroadcast,
                     onRefreshTemplates = viewModel::refreshTemplates,
-                    onOpenModels = { selectedSection = AdminSection.MODELS },
-                    onOpenPayments = { selectedSection = AdminSection.PAYMENTS },
-                    onOpenReports = { selectedSection = AdminSection.REPORTS },
+                    onOpenModels = { navigateToSection(AdminSection.MODELS) },
+                    onOpenPayments = { navigateToSection(AdminSection.PAYMENTS) },
+                    onOpenReports = { navigateToSection(AdminSection.REPORTS) },
                     onLogout = viewModel::logout
                 )
                 AdminSection.ACTIVITY_LOGS -> AdminActivityLogsScreen(auditLogs = auditLogs)
@@ -639,7 +784,7 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                 AdminSidebar(
                     selected = selectedSection,
                     themeMode = themeMode,
-                    onSelect = { selectedSection = it },
+                    onSelect = { navigateToSection(it) },
                     onToggleTheme = {
                         viewModel.setThemeMode(if (c.isDark) AppThemeMode.LIGHT else AppThemeMode.DARK)
                     },
@@ -651,7 +796,7 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                 }
             }
         } else {
-            // Mobile: ModalNavigationDrawer listing ALL 12 sections + top menu bar + quick bottom nav
+            // Mobile: ModalNavigationDrawer listing ALL admin sections + top menu bar + quick bottom nav
             ModalNavigationDrawer(
                 drawerState = drawerState,
                 drawerContent = {
@@ -663,7 +808,7 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                             selected = selectedSection,
                             themeMode = themeMode,
                             onSelect = {
-                                selectedSection = it
+                                navigateToSection(it)
                                 scope.launch { drawerState.close() }
                             },
                             onToggleTheme = {
@@ -729,7 +874,7 @@ private fun AdminShell(viewModel: StyleoViewModel) {
                                 val selected = selectedSection == sec
                                 NavigationBarItem(
                                     selected = selected,
-                                    onClick = { selectedSection = sec },
+                                    onClick = { navigateToSection(sec) },
                                     icon = { Icon(sec.icon, contentDescription = sec.label) },
                                     label = { Text(sec.shortLabel, maxLines = 1) },
                                     colors = NavigationBarItemDefaults.colors(

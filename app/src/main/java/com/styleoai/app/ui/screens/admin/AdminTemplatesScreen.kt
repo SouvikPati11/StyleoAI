@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.Flow
 @Composable
 fun AdminTemplatesScreen(
     templates: List<StyleTemplate>,
+    categories: List<TemplateCategory>,
     models: List<AiModelConfig>,
     observeVersions: (String) -> Flow<List<TemplateVersionRecord>>,
     onSaveTemplate: (
@@ -276,6 +277,7 @@ fun AdminTemplatesScreen(
     if (creatingNew || editing != null) {
         TemplateEditorDialog(
             initial = editing,
+            categories = categories,
             models = models,
             onDismiss = { creatingNew = false; editing = null },
             onSave = { name, desc, cat, prevUri, refUri, genType, prompt, neg, modelId, cost, ratio, res, trending, status, order ->
@@ -319,6 +321,7 @@ fun AdminTemplatesScreen(
 @Composable
 private fun TemplateEditorDialog(
     initial: StyleTemplate?,
+    categories: List<TemplateCategory>,
     models: List<AiModelConfig>,
     onDismiss: () -> Unit,
     onSave: (
@@ -331,8 +334,8 @@ private fun TemplateEditorDialog(
     val c = StyleoTheme.colors
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var description by remember { mutableStateOf(initial?.description ?: "") }
-    var category by remember { mutableStateOf(initial?.category ?: "Editorial") }
-    var previewUri by remember { mutableStateOf(initial?.previewImageUri ?: "res://img_tpl_editorial") }
+    var category by remember { mutableStateOf(initial?.category ?: (categories.firstOrNull()?.name ?: "Cyberpunk")) }
+    var previewUri by remember { mutableStateOf(initial?.previewImageUri ?: "res://img_tpl_cyberpunk") }
     var refUri by remember { mutableStateOf(initial?.referenceImageUri) }
     var genType by remember { mutableStateOf(initial?.generationType ?: GenerationType.BOTH) }
     var prompt by remember { mutableStateOf(initial?.prompt ?: "") }
@@ -340,7 +343,7 @@ private fun TemplateEditorDialog(
     var modelId by remember { mutableStateOf(initial?.modelId ?: (models.firstOrNull()?.id ?: "model_studio_fast")) }
     var costText by remember { mutableStateOf((initial?.creditCost ?: 3).toString()) }
     var ratio by remember { mutableStateOf(initial?.aspectRatio ?: "3:4") }
-    var res by remember { mutableStateOf(initial?.resolution ?: "1K") }
+    var res by remember { mutableStateOf(initial?.resolution ?: "2K") }
     var trending by remember { mutableStateOf(initial?.trending ?: false) }
     var status by remember { mutableStateOf(initial?.status ?: TemplateStatus.DRAFT) }
     var sortOrderText by remember { mutableStateOf((initial?.sortOrder ?: 10).toString()) }
@@ -370,10 +373,34 @@ private fun TemplateEditorDialog(
                 )
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Template Name") }, colors = styleoTextFieldColors(), modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(value = description, onValueChange = { description = it }, label = { Text("Description") }, colors = styleoTextFieldColors(), modifier = Modifier.fillMaxWidth(), maxLines = 2)
+                Text("Category", style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
+                val categoryOptions = remember(categories, category) {
+                    (categories.map { it.name } + listOf(category)).filter { it.isNotBlank() }.distinct()
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(categoryOptions) { catOption ->
+                        FilterChip(
+                            selected = category.equals(catOption, ignoreCase = true),
+                            onClick = { category = catOption },
+                            label = { Text(catOption) },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        )
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = category, onValueChange = { category = it }, label = { Text("Category") }, colors = styleoTextFieldColors(), modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = costText, onValueChange = { costText = it.filter(Char::isDigit) }, label = { Text("Credits") }, colors = styleoTextFieldColors(), modifier = Modifier.weight(0.5f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                    OutlinedTextField(value = sortOrderText, onValueChange = { sortOrderText = it.filter(Char::isDigit) }, label = { Text("Order") }, colors = styleoTextFieldColors(), modifier = Modifier.weight(0.5f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                    OutlinedTextField(value = costText, onValueChange = { costText = it.filter(Char::isDigit) }, label = { Text("Credits") }, colors = styleoTextFieldColors(), modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                    OutlinedTextField(value = sortOrderText, onValueChange = { sortOrderText = it.filter(Char::isDigit) }, label = { Text("Order") }, colors = styleoTextFieldColors(), modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                }
+                Text("Aspect Ratio & Resolution", style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(AspectRatioOption.entries) { opt ->
+                        FilterChip(selected = ratio == opt.code, onClick = { ratio = opt.code }, label = { Text(opt.code) }, modifier = Modifier.heightIn(min = 48.dp))
+                    }
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(OutputResolution.entries) { opt ->
+                        FilterChip(selected = res == opt.code, onClick = { res = opt.code }, label = { Text(opt.code) }, modifier = Modifier.heightIn(min = 48.dp))
+                    }
                 }
                 Text("Media Assets (Uploaded Separately)", style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {

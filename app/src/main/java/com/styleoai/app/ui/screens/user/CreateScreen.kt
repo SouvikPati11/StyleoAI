@@ -119,45 +119,67 @@ fun CreateScreen(
             }
         }
 
-        // Prompt / Instruction Box with sparkle icon
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = if (selectedTemplate != null) draft.userInstruction else draft.prompt,
-                onValueChange = { value ->
-                    onUpdateDraft {
-                        if (selectedTemplate != null) it.copy(userInstruction = value)
-                        else it.copy(prompt = value)
-                    }
-                },
-                placeholder = {
-                    Text(
-                        if (selectedTemplate != null) "Optional refinements (e.g., softer lighting, keep jacket black...)"
-                        else "Enter your prompt...\n(e.g. a beautiful portrait with flowers)",
-                        color = c.textTertiary
-                    )
-                },
-                trailingIcon = {
-                    Icon(
-                        Icons.Rounded.AutoAwesome,
-                        contentDescription = "Prompt enhancer",
-                        tint = c.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                },
-                minLines = 3,
-                maxLines = 5,
-                shape = RoundedCornerShape(18.dp),
-                colors = styleoTextFieldColors(),
-                modifier = Modifier.fillMaxWidth().testTag("prompt_input")
-            )
+        // Prompt Box (custom creation only; templates use Photo Upload directly)
+        if (selectedTemplate == null) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = draft.prompt,
+                    onValueChange = { value ->
+                        onUpdateDraft { it.copy(prompt = value) }
+                    },
+                    placeholder = {
+                        Text(
+                            "Enter your prompt...\n(e.g. a dramatic Cyberpunk portrait in neon rain)",
+                            color = c.textTertiary
+                        )
+                    },
+                    trailingIcon = {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            contentDescription = "Prompt enhancer",
+                            tint = c.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    minLines = 3,
+                    maxLines = 5,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = styleoTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth().testTag("prompt_input")
+                )
 
-            if (selectedTemplate == null) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(EXAMPLE_PROMPTS) { sample ->
                         AssistChip(
                             onClick = { onUpdateDraft { it.copy(prompt = sample) } },
                             label = { Text(sample.take(26) + "…", maxLines = 1) },
                             modifier = Modifier.heightIn(min = 48.dp)
+                        )
+                    }
+                }
+            }
+        } else {
+            GlassCard(shape = RoundedCornerShape(16.dp), borderColor = c.primary.copy(alpha = 0.5f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    StyleoImage(
+                        uri = selectedTemplate.previewImageUri,
+                        contentDescription = selectedTemplate.name,
+                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            selectedTemplate.name,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = c.textPrimary
+                        )
+                        Text(
+                            "${selectedTemplate.category} · ${selectedTemplate.aspectRatio} · ${selectedTemplate.resolution} · Photo Upload",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.textSecondary
                         )
                     }
                 }
@@ -245,6 +267,8 @@ fun CreateScreen(
                                     onUpdateDraft {
                                         it.copy(
                                             selectedTemplateId = if (isSelected) null else tpl.id,
+                                            mode = if (isSelected) it.mode else GenerationType.IMAGE_TO_IMAGE,
+                                            userInstruction = "",
                                             aspectRatio = tpl.aspectRatio,
                                             resolution = tpl.resolution,
                                             selectedModelId = tpl.modelId

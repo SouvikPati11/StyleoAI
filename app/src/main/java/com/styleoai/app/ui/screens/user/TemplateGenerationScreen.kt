@@ -74,17 +74,11 @@ fun TemplateGenerationScreen(
         }
     }
 
-    val supportsImageToImage = template.generationType == GenerationType.IMAGE_TO_IMAGE ||
-        template.generationType == GenerationType.BOTH
-    val supportsBoth = template.generationType == GenerationType.BOTH
-    val requiresUserPhoto = draft.mode == GenerationType.IMAGE_TO_IMAGE
     val modelConfig = models.firstOrNull { it.id == template.modelId }
     val availableCredits = wallet?.availableCredits ?: 0
     val hasEnoughCredits = availableCredits >= template.creditCost
     val hasValidPhoto = !draft.inputImageUri.isNullOrBlank()
-    val canGenerate = hasEnoughCredits &&
-        !draft.isSubmitting &&
-        (!requiresUserPhoto || hasValidPhoto)
+    val canGenerate = hasEnoughCredits && !draft.isSubmitting && hasValidPhoto
 
     Column(
         modifier = Modifier
@@ -227,42 +221,6 @@ fun TemplateGenerationScreen(
                 }
             }
 
-            // Optional mode selector ONLY for templates supporting BOTH I2I and T2I
-            if (supportsBoth) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(c.surfaceVariant)
-                        .border(1.dp, c.border, RoundedCornerShape(14.dp))
-                        .padding(4.dp)
-                ) {
-                    listOf(
-                        GenerationType.IMAGE_TO_IMAGE to "Use My Photo",
-                        GenerationType.TEXT_TO_IMAGE to "Prompt Only"
-                    ).forEach { (mode, label) ->
-                        val active = draft.mode == mode
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("template_mode_${mode.name}")
-                                .clickable { onUpdateDraft { it.copy(mode = mode) } },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (active) c.primary else Color.Transparent
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (active) Color.White else c.textSecondary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
             // Step 2: Example / Style Preview vs User Photo guidance
             if (!template.referenceImageUri.isNullOrBlank()) {
                 GlassCard(shape = RoundedCornerShape(16.dp)) {
@@ -292,9 +250,8 @@ fun TemplateGenerationScreen(
                 }
             }
 
-            // Step 3: User Source Photo Upload
-            if (supportsImageToImage && requiresUserPhoto) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Step 3: User Source Photo Upload (Only supported input mode)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -464,33 +421,6 @@ fun TemplateGenerationScreen(
                             }
                         }
                     }
-                }
-            }
-
-            // Optional Refinement Instruction (never required!)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Optional Refinement",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = c.textPrimary
-                )
-                OutlinedTextField(
-                    value = draft.userInstruction,
-                    onValueChange = { value ->
-                        onUpdateDraft { it.copy(userInstruction = value.take(500)) }
-                    },
-                    placeholder = {
-                        Text(
-                            "Leave blank to apply this template's exact style, or add a small tweak (e.g., softer lighting)...",
-                            color = c.textTertiary
-                        )
-                    },
-                    minLines = 2,
-                    maxLines = 4,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = styleoTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth().testTag("template_optional_instruction_input")
-                )
             }
 
             // Admin test-only preview of prompt (never shown to regular users!)
@@ -560,17 +490,17 @@ fun TemplateGenerationScreen(
                 GradientButton(
                     text = when {
                         draft.isSubmitting -> "Generating…"
-                        requiresUserPhoto && !hasValidPhoto -> "Upload a Photo to Generate"
+                        !hasValidPhoto -> "Upload a Photo to Generate"
                         !hasEnoughCredits -> "Need ${template.creditCost} Credits"
-                        requiresUserPhoto -> "Generate with My Photo (${template.creditCost} cr)"
-                        else -> "Generate (${template.creditCost} cr)"
+                        else -> "Generate with My Photo (${template.creditCost} cr)"
                     },
                     trailingIcon = Icons.Rounded.AutoAwesome,
                     onClick = {
                         if (!hasEnoughCredits) onOpenWallet()
-                        else if (requiresUserPhoto && !hasValidPhoto) {
+                        else if (!hasValidPhoto) {
                             photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                         } else {
+                            onUpdateDraft { it.copy(mode = GenerationType.IMAGE_TO_IMAGE, userInstruction = "") }
                             onGenerate()
                         }
                     },
